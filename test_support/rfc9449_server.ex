@@ -1,7 +1,7 @@
 defmodule ReqDPoP.RFC9449Server do
   @moduledoc false
 
-  @allowed_algs ~w(ES256 RS256)
+  @allowed_algs ~w(ES256 PS256 RS256)
   @max_jti_length 256
 
   def adapter(opts) when is_list(opts) do
@@ -61,6 +61,7 @@ defmodule ReqDPoP.RFC9449Server do
 
   defp alg_name({:jose_jws_alg_ecdsa, :ES256}), do: "ES256"
   defp alg_name({:jose_jws_alg_rsa_pkcs1_v1_5, :RS256}), do: "RS256"
+  defp alg_name({:jose_jws_alg_rsa_pss, :PS256}), do: "PS256"
   defp alg_name(_alg), do: nil
 
   defp verify_protected_header(%{"typ" => "dpop+jwt", "alg" => alg, "jwk" => jwk})

@@ -4,7 +4,7 @@ defmodule ReqDPoP do
 
   Attach the plugin to a `Req.Request` with `attach/2`:
 
-      key = ReqDPoP.Key.generate(:es256)
+      key = ReqDPoP.Key.generate(:ps256)
 
       client =
         Req.new(base_url: "https://api.example.com")
@@ -58,7 +58,7 @@ defmodule ReqDPoP do
   alias ReqDPoP.Key
   alias ReqDPoP.Nonce
 
-  @type alg :: :es256 | :rs256
+  @type alg :: :es256 | :rs256 | :ps256
   @type clock :: (-> integer()) | (Req.Request.t() -> integer())
   @type jti :: (-> binary()) | (Req.Request.t() -> binary())
   @type proof_option ::
@@ -91,7 +91,8 @@ defmodule ReqDPoP do
 
     * `:key` - required DPoP private key. Accepts `ReqDPoP.Key`, `JOSE.JWK`,
       or a JWK map. P-256 EC keys sign with ES256 and RSA keys of at least
-      2048 bits sign with RS256. See `ReqDPoP.Key.load!/1`.
+      2048 bits sign with PS256 or RS256. New RSA keys should use PS256.
+      See `ReqDPoP.Key.load!/1`.
     * `:access_token` - optional token string or function. When present, the
       plugin adds `Authorization: DPoP ...` and computes the proof `ath` claim.
       An empty string is treated as no token. The function runs once per
@@ -103,8 +104,9 @@ defmodule ReqDPoP do
     * `:max_nonce_retries` - defaults to `1`, counted per origin.
     * `:clock` - injectable Unix-second clock for tests.
     * `:jti` - injectable JTI generator for tests.
-    * `:alg` - optional. Must match the key type: `:es256` for P-256 EC keys,
-      `:rs256` for RSA keys.
+    * `:alg` - optional. Must match the key type and any JWK `alg` member:
+      `:es256` for P-256 EC keys, or `:ps256` (recommended) and `:rs256` for
+      RSA keys. An unlabeled RSA JWK defaults to RS256 for compatibility.
     * `:origin` - optional `http` or `https` origin, such as
       `"https://api.example.com"`, signed into `htu` in place of the scheme,
       host and port of the URL the request is sent to. The request path is
@@ -410,12 +412,38 @@ defmodule ReqDPoP do
       "jwk" => Key.proof_jwk(config.key)
     }
 
-    config.key
+    sign_proof(config.key, config.alg, header, claims)
+  end
+
+  # RFC 7518 section 3.5 fixes the PS256 salt length to the SHA-256 output
+  # length. erlang-jose 1.11 delegates signing to OpenSSL's maximum-salt
+  # default, so sign this algorithm directly with the required parameters.
+  defp sign_proof(key, :ps256, header, claims) do
+    protected = header |> JSON.encode!() |> encode64()
+    payload = claims |> JSON.encode!() |> encode64()
+    signing_input = protected <> "." <> payload
+
+    private_key = key |> Key.jose_jwk() |> JOSE.JWK.to_key() |> elem(1)
+
+    signature =
+      :public_key.sign(signing_input, :sha256, private_key,
+        rsa_padding: :rsa_pkcs1_pss_padding,
+        rsa_pss_saltlen: 32,
+        rsa_mgf1_md: :sha256
+      )
+
+    signing_input <> "." <> encode64(signature)
+  end
+
+  defp sign_proof(key, _alg, header, claims) do
+    key
     |> Key.jose_jwk()
     |> JOSE.JWT.sign(header, claims)
     |> JOSE.JWS.compact()
     |> elem(1)
   end
+
+  defp encode64(value) when is_binary(value), do: Base.url_encode64(value, padding: false)
 
   defp required_option!(opts, key) do
     case Keyword.fetch(opts, key) do
@@ -476,10 +504,10 @@ defmodule ReqDPoP do
       end
 
     alg = Keyword.get(opts, :alg, key.alg)
-    validate_alg!(key, alg)
+    key = Key.select_alg!(key, alg)
 
     %{
-      key: %{key | alg: alg},
+      key: key,
       alg: alg,
       access_token: opts |> option!(:access_token, nil, &value_or_fun?/1) |> redact(),
       nonce: option!(opts, :nonce, nil, &value_or_fun?/1),
@@ -564,18 +592,6 @@ defmodule ReqDPoP do
   end
 
   defp non_neg_integer?(value), do: is_integer(value) and value >= 0
-
-  # `Key.load!/1` rejects keys it cannot assign an algorithm to, so `key.alg`
-  # is always set here.
-  defp validate_alg!(%Key{alg: key_alg}, alg) when alg != key_alg do
-    raise Error,
-      reason: {:alg_mismatch, alg, key_alg},
-      message:
-        "signing algorithm #{inspect(alg)} does not match the key, " <>
-          "which signs with #{inspect(key_alg)}"
-  end
-
-  defp validate_alg!(_key, _alg), do: :ok
 
   # Req redacts the Authorization header in `inspect/1`. Keep a plain-string
   # token out of the inspected request options too; a closure inspects as

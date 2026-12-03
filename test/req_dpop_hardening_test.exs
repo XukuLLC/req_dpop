@@ -927,6 +927,48 @@ defmodule ReqDPoPHardeningTest do
                ReqDPoP.proof(key: key, alg: :hs256, htm: :get, htu: "https://api.example.com/r")
     end
 
+    test "rejects a JWK alg that is unsupported or incompatible with its key" do
+      ec = Key.generate(:es256) |> Key.export()
+      rsa = Key.generate(:rs256) |> Key.export()
+
+      for map <- [
+            Map.put(ec, "alg", "PS256"),
+            Map.put(ec, "alg", "RS256"),
+            Map.put(rsa, "alg", "ES256"),
+            Map.put(rsa, "alg", "HS256"),
+            Map.put(rsa, "alg", nil),
+            Map.put(rsa, "alg", 256)
+          ] do
+        assert {:error, %ReqDPoP.Error{reason: :unsupported_key}} =
+                 ReqDPoP.proof(key: map, htm: :get, htu: "https://api.example.com/r")
+      end
+    end
+
+    test "does not let an option or key struct override a declared JWK alg" do
+      ps256 = Key.generate(:ps256)
+      rs256 = Key.generate(:rs256) |> Key.export() |> Map.put("alg", "RS256")
+
+      assert {:error, %ReqDPoP.Error{reason: {:alg_mismatch, :rs256, :ps256}}} =
+               ReqDPoP.proof(
+                 key: ps256,
+                 alg: :rs256,
+                 htm: :get,
+                 htu: "https://api.example.com/r"
+               )
+
+      assert {:error, %ReqDPoP.Error{reason: {:alg_mismatch, :ps256, :rs256}}} =
+               ReqDPoP.proof(
+                 key: rs256,
+                 alg: :ps256,
+                 htm: :get,
+                 htu: "https://api.example.com/r"
+               )
+
+      hand_built = %Key{jwk: JOSE.JWK.from_map(rs256), alg: :ps256}
+
+      assert_raise ReqDPoP.Error, fn -> Key.load!(hand_built) end
+    end
+
     test "invalid key errors do not echo the rejected value" do
       pem = "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEsecretsecret\n-----END EC PRIVATE KEY-----"
       error = assert_raise ReqDPoP.Error, fn -> Key.load!(pem) end

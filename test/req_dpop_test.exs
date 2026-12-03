@@ -50,6 +50,39 @@ defmodule ReqDPoPTest do
     assert protected.fields["jwk"] == Key.public_jwk(key)
   end
 
+  test "supports PS256 proofs with generated RSA-3072 keys" do
+    key = Key.generate(:ps256)
+    proof = proof!(key: key)
+    protected = protected(proof)
+
+    assert protected.alg == {:jose_jws_alg_rsa_pss, :PS256}
+    assert protected.fields["jwk"] == Key.proof_jwk(key)
+    assert rsa_bits(Key.export(key)["n"]) == 3072
+    assert {true, _jwt, _jws} = JOSE.JWT.verify_strict(Key.jose_jwk(key), ["PS256"], proof)
+
+    [encoded_header, encoded_payload, encoded_signature] = String.split(proof, ".", parts: 3)
+    signature = Base.url_decode64!(encoded_signature, padding: false)
+    public_key = key |> Key.jose_jwk() |> JOSE.JWK.to_public() |> JOSE.JWK.to_key() |> elem(1)
+
+    assert :jose_jwa_pkcs1.rsassa_pss_verify(
+             :sha256,
+             encoded_header <> "." <> encoded_payload,
+             signature,
+             32,
+             public_key
+           )
+
+    assert :public_key.verify(
+             encoded_header <> "." <> encoded_payload,
+             :sha256,
+             signature,
+             public_key,
+             rsa_padding: :rsa_pkcs1_pss_padding,
+             rsa_pss_saltlen: 32,
+             rsa_mgf1_md: :sha256
+           )
+  end
+
   test "thumbprint is stable across loaded key material" do
     key = Key.generate(:es256)
     exported = Key.export(key)
@@ -79,6 +112,28 @@ defmodule ReqDPoPTest do
     proof = proof!(key: key)
 
     assert protected(proof).alg == {:jose_jws_alg_rsa_pkcs1_v1_5, :RS256}
+  end
+
+  test "exported PS256 key material keeps its algorithm" do
+    key =
+      :ps256
+      |> Key.generate()
+      |> Key.export()
+      |> Key.load!()
+
+    proof = proof!(key: key)
+
+    assert key.alg == :ps256
+    assert protected(proof).alg == {:jose_jws_alg_rsa_pss, :PS256}
+  end
+
+  test "an unlabeled RSA key defaults to RS256 and permits explicit PS256" do
+    jwk = Key.generate(:rs256) |> Key.export() |> Map.delete("alg")
+
+    assert Key.load!(jwk).alg == :rs256
+
+    proof = proof!(key: jwk, alg: :ps256)
+    assert protected(proof).alg == {:jose_jws_alg_rsa_pss, :PS256}
   end
 
   test "attaches DPoP and Authorization headers" do
@@ -156,7 +211,7 @@ defmodule ReqDPoPTest do
     response =
       Req.new(base_url: "https://api.example.com", adapter: adapter)
       |> ReqDPoP.attach(
-        key: Key.generate(:es256),
+        key: Key.generate(:ps256),
         access_token: access_token,
         clock: fn -> @iat end,
         jti: fn -> "server-verified-jti" end
@@ -186,7 +241,7 @@ defmodule ReqDPoPTest do
 
     Req.new(base_url: "https://api.example.com", adapter: adapter)
     |> ReqDPoP.attach(
-      key: Key.generate(:es256),
+      key: Key.generate(:ps256),
       access_token: access_token,
       clock: fn -> @iat end,
       jti: fn -> "attesto-resource-jti" end
@@ -698,6 +753,14 @@ defmodule ReqDPoPTest do
   end
 
   defp protected(proof), do: JOSE.JWT.peek_protected(proof)
+
+  defp rsa_bits(n) do
+    n
+    |> Base.url_decode64!(padding: false)
+    |> :binary.decode_unsigned()
+    |> Integer.digits(2)
+    |> length()
+  end
 
   defp auth0_access_token(dpop_key, now) do
     issuer = "https://issuer.example.com/"
