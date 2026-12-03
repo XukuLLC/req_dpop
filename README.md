@@ -16,7 +16,7 @@ when configured, attaches a DPoP-bound access token.
 ```elixir
 def deps do
   [
-    {:req_dpop, "~> 0.8"}
+    {:req_dpop, "~> 0.9"}
   ]
 end
 ```
@@ -24,7 +24,7 @@ end
 ## Resource Request
 
 ```elixir
-key = ReqDPoP.Key.generate(:es256)
+key = ReqDPoP.Key.generate(:ps256)
 
 client =
   Req.new(base_url: "https://api.example.com")
@@ -111,7 +111,7 @@ Generated keys are process-local values. Production clients should persist the
 DPoP key if they need stable sender binding across restarts:
 
 ```elixir
-key = ReqDPoP.Key.generate(:es256)
+key = ReqDPoP.Key.generate(:ps256)
 jwk = ReqDPoP.Key.export(key)
 key = ReqDPoP.Key.load!(jwk)
 ```
@@ -126,12 +126,16 @@ key = ReqDPoP.Key.load!(jwk)
 - The proof `jwk` header carries only the RFC 7638 thumbprint members of the
   key. Other members of a loaded JWK map, such as `kid`, stay out of the proof.
 - Keys are validated on load: a complete private P-256 EC key, or a private
-  RSA key of at least 2048 bits. `inspect/1` of a key shows the algorithm only.
+  RSA key of at least 2048 bits. A JWK's `alg`, when present, must agree with
+  its key type. `inspect/1` of a key shows the algorithm only.
 - A plain-string `:access_token` is kept out of `inspect/1` output for the
   request. Passing a zero-arity function works as well.
 - Req's `:auth` option and `:access_token` both set `Authorization`; setting
   both raises.
-- Supported signing keys are P-256 EC (ES256) and RSA (RS256).
+- Supported signing algorithms are ES256 with P-256 EC keys and PS256 or
+  RS256 with RSA keys. `ReqDPoP.Key.generate(:ps256)` creates a 3072-bit RSA
+  key and is recommended for new RSA deployments. `generate(:rs256)` remains
+  RSA-2048 for compatibility.
 
 ## Development
 

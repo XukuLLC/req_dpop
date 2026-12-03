@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.9.0
+
+Added:
+
+- Add PS256 (RSA-PSS with SHA-256) proof signing. `ReqDPoP.Key.generate(:ps256)`
+  creates an RSA-3072 key and records `"alg": "PS256"` so an export/load
+  round trip retains the algorithm. Proofs use the RFC 7518-mandated 32-byte
+  salt and SHA-256 MGF1 parameters. PS256 is recommended for new RSA keys.
+- Allow callers to select PS256 or RS256 for an unlabeled compatible RSA key.
+  Unlabeled RSA keys still default to RS256, and `generate(:rs256)` remains
+  RSA-2048, preserving existing behavior.
+
+Security:
+
+- Enforce a JWK's `alg` member when loading and selecting a signing algorithm.
+  P-256 keys accept only ES256; RSA keys accept PS256 or RS256; and a caller
+  cannot override a declared algorithm with another one.
+
 ## v0.8.0
 
 Breaking:

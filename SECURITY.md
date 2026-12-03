@@ -35,3 +35,12 @@ authentication on an unsolicited `pre_shared_key` extension; fixed in OTP
 27.3.4.18, 28.5.0.7, 29.1.1). Run this package on OTP 27.3.4.19, 28.5.0.8, or
 29.1.2 or later, which also carry the October 2026 `ssl` and `inets` fixes.
 OTP 26 has received no security patches since OTP 29.0 shipped.
+
+## Post-quantum deployment posture
+
+For new deployments, prefer a fully patched OTP 29 runtime linked to OpenSSL
+3.5 or later and RFC 10024 hybrid TLS. This package supports PS256 with newly
+generated RSA-3072 keys as a current FAPI-compatible hardening step. DPoP proof
+signing does not replace TLS protection, and hybrid TLS does not upgrade the
+proof-signing key. RFC 9964 ML-DSA is not yet implemented here; no private
+post-quantum DPoP encoding is defined.
