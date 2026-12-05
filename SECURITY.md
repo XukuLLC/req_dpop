@@ -43,9 +43,13 @@ For new deployments, prefer a fully patched OTP 29 runtime linked to OpenSSL
 
 All DPoP proof signing algorithms supported by this package — ES256, PS256
 (even with newly generated RSA-3072 keys), and RS256 — are **classical**
-signature algorithms and are **not post-quantum**. Prefer ES256 for general
-deployments, and use PS256 with newly generated RSA-3072 keys when existing
-policy requires RSA (a classical FAPI-compatible hardening step over RS256).
+signature algorithms and are **not post-quantum**. During the current
+transition, prefer PS256 with a newly generated RSA-3072 key when the
+authorization and resource servers advertise PS256. This is a classical,
+FAPI-compatible interim bridge, not post-quantum protection. Keep ES256 when
+peer support or an existing registration requires it; do not select PS256
+without negotiating support.
+
 DPoP proof signing does not replace TLS protection, and hybrid TLS does not
 upgrade the proof-signing key. RFC 9964 ML-DSA is not yet implemented here; no
 private post-quantum DPoP encoding is defined.

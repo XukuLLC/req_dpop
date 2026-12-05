@@ -12,11 +12,12 @@ defmodule ReqDPoP do
 
       Req.get!(client, url: "/resource")
 
-  Prefer `:es256` for general deployments, or `:ps256` when existing policy
-  requires RSA. Choose an algorithm supported by the authorization server's
-  `dpop_signing_alg_values_supported` metadata and resource server
-  `WWW-Authenticate: DPoP algs="..."` challenges. ES256, PS256, and RS256 are
-  classical signature algorithms, not post-quantum.
+  Prefer `:ps256` with a newly generated RSA-3072 key as an interim classical
+  hardening step when both peers advertise it. Keep `:es256` when peer support
+  or an existing registration requires it. Choose an algorithm supported by
+  the authorization server's `dpop_signing_alg_values_supported` metadata and
+  resource server `WWW-Authenticate: DPoP algs="..."` challenges. ES256,
+  PS256, and RS256 are classical signature algorithms, not post-quantum.
 
   To use proof-only mode for token endpoint requests, omit `:access_token`.
 
@@ -96,9 +97,10 @@ defmodule ReqDPoP do
   Options:
 
     * `:key` - required DPoP private key. Accepts `ReqDPoP.Key`, `JOSE.JWK`,
-      or a JWK map. P-256 EC keys sign with ES256 (preferred for general use)
-      and RSA keys of at least 2048 bits sign with PS256 (preferred when
-      existing policy requires RSA) or RS256. Declared JWK `alg` values are
+      or a JWK map. P-256 EC keys sign with ES256, and RSA keys of at least
+      2048 bits sign with PS256 or RS256. PS256 with a new RSA-3072 key is the
+      preferred interim classical hardening step when peers advertise it.
+      Declared JWK `alg` values are
       enforced: an RSA JWK with `"alg": "PS256"` signs PS256, and mismatched
       or unsupported declared `alg` values are rejected. See
       `ReqDPoP.Key.load!/1`.

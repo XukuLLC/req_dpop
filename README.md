@@ -116,7 +116,7 @@ jwk = ReqDPoP.Key.export(key)
 key = ReqDPoP.Key.load!(jwk)
 ```
 
-When an existing deployment policy requires RSA, generate a PS256 key instead:
+When both peers advertise PS256, generate an RSA-3072 PS256 key instead:
 
 ```elixir
 key = ReqDPoP.Key.generate(:ps256)
@@ -129,9 +129,10 @@ key = ReqDPoP.Key.load!(jwk)
 Supported DPoP proof signing algorithms are `:es256` (P-256 EC), `:ps256`
 (RSA-PSS with SHA-256), and `:rs256` (RSASSA-PKCS1-v1_5 with SHA-256):
 
-- **Prefer `:es256` for general deployments.** Use `:ps256`
-  (`ReqDPoP.Key.generate(:ps256)`, which creates a 3072-bit RSA key) when an
-  existing policy requires RSA. `generate(:rs256)` remains RSA-2048 for
+- **Prefer `:ps256` as an interim classical hardening step when peers advertise
+  it.** `ReqDPoP.Key.generate(:ps256)` creates a 3072-bit RSA key. This is not
+  post-quantum protection. Keep `:es256` when peer support or an existing
+  registration requires it; `generate(:rs256)` remains RSA-2048 for
   compatibility.
 - **Select from server-advertised algorithms.** Choose an algorithm supported
   by both the authorization server (`dpop_signing_alg_values_supported` in OAuth
@@ -196,13 +197,13 @@ When upgrading from 0.8 to 0.9.x:
   request. Passing a zero-arity function works as well.
 - Req's `:auth` option and `:access_token` both set `Authorization`; setting
   both raises.
-- Supported signing algorithms are ES256 with P-256 EC keys (preferred for
-  general deployments) and PS256 or RS256 with RSA keys.
-  `ReqDPoP.Key.generate(:ps256)` creates a 3072-bit RSA key and is recommended
-  when existing policy requires RSA; `generate(:rs256)` remains RSA-2048 for
-  compatibility. All three algorithms are classical, not post-quantum. Choose
-  an algorithm advertised in `dpop_signing_alg_values_supported` and
-  `WWW-Authenticate: DPoP algs="..."` challenges.
+- Supported signing algorithms are ES256 with P-256 EC keys and PS256 or RS256
+  with RSA keys. When peers advertise it, PS256 with a newly generated
+  RSA-3072 key is the preferred interim classical hardening step;
+  `generate(:rs256)` remains RSA-2048 for compatibility. All three algorithms
+  are classical, not post-quantum. Choose an algorithm advertised in
+  `dpop_signing_alg_values_supported` and `WWW-Authenticate: DPoP algs="..."`
+  challenges, and retain ES256 when interoperability requires it.
 
 ## Development
 
