@@ -24,7 +24,7 @@ end
 ## Resource Request
 
 ```elixir
-key = ReqDPoP.Key.generate(:ps256)
+key = ReqDPoP.Key.generate(:es256)
 
 client =
   Req.new(base_url: "https://api.example.com")
@@ -111,10 +111,74 @@ Generated keys are process-local values. Production clients should persist the
 DPoP key if they need stable sender binding across restarts:
 
 ```elixir
-key = ReqDPoP.Key.generate(:ps256)
+key = ReqDPoP.Key.generate(:es256)
 jwk = ReqDPoP.Key.export(key)
 key = ReqDPoP.Key.load!(jwk)
 ```
+
+When an existing deployment policy requires RSA, generate a PS256 key instead:
+
+```elixir
+key = ReqDPoP.Key.generate(:ps256)
+jwk = ReqDPoP.Key.export(key) # includes "alg": "PS256"
+key = ReqDPoP.Key.load!(jwk)
+```
+
+## Signing Algorithms and Upgrading to 0.9.x
+
+Supported DPoP proof signing algorithms are `:es256` (P-256 EC), `:ps256`
+(RSA-PSS with SHA-256), and `:rs256` (RSASSA-PKCS1-v1_5 with SHA-256):
+
+- **Prefer `:es256` for general deployments.** Use `:ps256`
+  (`ReqDPoP.Key.generate(:ps256)`, which creates a 3072-bit RSA key) when an
+  existing policy requires RSA. `generate(:rs256)` remains RSA-2048 for
+  compatibility.
+- **Select from server-advertised algorithms.** Choose an algorithm supported
+  by both the authorization server (`dpop_signing_alg_values_supported` in OAuth
+  2.0 server metadata, RFC 9449 section 5.1) and resource servers (the `algs`
+  parameter in `WWW-Authenticate: DPoP` challenges, RFC 9449 section 7.1). Not
+  every DPoP server accepts PS256 or RSA.
+- **Classical, not post-quantum.** ES256, PS256 (including RSA-3072), and RS256
+  are all classical signature algorithms and do not provide post-quantum
+  security. See `SECURITY.md` in the repository for deployment guidance.
+
+When upgrading from 0.8 to 0.9.x:
+
+- **Declared `"PS256"` begins signing PS256.** Before 0.9, a JWK's `"alg"`
+  member was ignored and every RSA key signed RS256. Starting in 0.9, an RSA
+  JWK carrying `"alg": "PS256"` loads as `:ps256` and signs PS256 proofs. If
+  you load persisted RSA JWKs with `"alg": "PS256"`, verify that your
+  authorization and resource servers advertise `"PS256"` in
+  `dpop_signing_alg_values_supported` and `WWW-Authenticate` `algs` before
+  upgrading.
+- **Mismatched or unsupported declared `"alg"` values are rejected.** A JWK
+  whose `"alg"` member is unsupported or incompatible with its key type (for
+  example `"RS256"` on a P-256 EC key, `"ES256"` or `"HS256"` on an RSA key,
+  or a non-string/`nil` `"alg"`) now raises `ReqDPoP.Error` with reason
+  `:unsupported_key` at load time. A caller `:alg` option or
+  `%ReqDPoP.Key{alg: ...}` struct cannot override a JWK's declared `"alg"`
+  (`{:alg_mismatch, requested, declared}`).
+- **Compatibility for unlabeled keys and direct structs.** Unlabeled RSA JWKs
+  continue to default to `:rs256` and allow opting into `alg: :ps256`. Version
+  0.9.0 accidentally rejected a directly constructed
+  `%ReqDPoP.Key{jwk: jwk, alg: nil}`; 0.9.1 restores inference from the JWK while
+  enforcing any declared JWK `"alg"`. The RS256 default in a key returned by
+  `generate(:rs256)` or `load!(unlabeled_rsa_jwk)` remains selectable with
+  `alg: :ps256`. A hand-built struct with a nondefault algorithm is an explicit
+  selection: it must agree with any declared JWK algorithm, and a conflicting
+  caller `alg:` option is rejected.
+- **Preserve or pin an RSA algorithm deliberately.** A PS256 choice survives an
+  export/load round trip only while the JWK's `"alg": "PS256"` member is
+  retained. Selecting PS256 only through a hand-built
+  `%ReqDPoP.Key{jwk: unlabeled_jwk, alg: :ps256}` does not add that member when
+  `ReqDPoP.Key.export/1` runs. Formats such as PEM do not retain it either, so
+  the resulting unlabeled RSA key loads as RS256. For durable PS256 persistence,
+  store a JWK whose own `"alg"` is `"PS256"`; `generate(:ps256)` does this by
+  default. A caller may pass `alg: :ps256` when attaching an intentionally
+  unlabeled key, but must do so again after every reload. To keep RS256 when
+  importing a JWK labeled `"PS256"`, remove that member (or replace it with
+  `"RS256"`) before loading instead of trying to override the declared
+  algorithm.
 
 ## Security Notes
 
@@ -132,10 +196,13 @@ key = ReqDPoP.Key.load!(jwk)
   request. Passing a zero-arity function works as well.
 - Req's `:auth` option and `:access_token` both set `Authorization`; setting
   both raises.
-- Supported signing algorithms are ES256 with P-256 EC keys and PS256 or
-  RS256 with RSA keys. `ReqDPoP.Key.generate(:ps256)` creates a 3072-bit RSA
-  key and is recommended for new RSA deployments. `generate(:rs256)` remains
-  RSA-2048 for compatibility.
+- Supported signing algorithms are ES256 with P-256 EC keys (preferred for
+  general deployments) and PS256 or RS256 with RSA keys.
+  `ReqDPoP.Key.generate(:ps256)` creates a 3072-bit RSA key and is recommended
+  when existing policy requires RSA; `generate(:rs256)` remains RSA-2048 for
+  compatibility. All three algorithms are classical, not post-quantum. Choose
+  an algorithm advertised in `dpop_signing_alg_values_supported` and
+  `WWW-Authenticate: DPoP algs="..."` challenges.
 
 ## Development
 

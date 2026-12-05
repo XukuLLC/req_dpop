@@ -39,8 +39,13 @@ OTP 26 has received no security patches since OTP 29.0 shipped.
 ## Post-quantum deployment posture
 
 For new deployments, prefer a fully patched OTP 29 runtime linked to OpenSSL
-3.5 or later and RFC 10024 hybrid TLS. This package supports PS256 with newly
-generated RSA-3072 keys as a current FAPI-compatible hardening step. DPoP proof
-signing does not replace TLS protection, and hybrid TLS does not upgrade the
-proof-signing key. RFC 9964 ML-DSA is not yet implemented here; no private
-post-quantum DPoP encoding is defined.
+3.5 or later and RFC 10024 hybrid TLS.
+
+All DPoP proof signing algorithms supported by this package — ES256, PS256
+(even with newly generated RSA-3072 keys), and RS256 — are **classical**
+signature algorithms and are **not post-quantum**. Prefer ES256 for general
+deployments, and use PS256 with newly generated RSA-3072 keys when existing
+policy requires RSA (a classical FAPI-compatible hardening step over RS256).
+DPoP proof signing does not replace TLS protection, and hybrid TLS does not
+upgrade the proof-signing key. RFC 9964 ML-DSA is not yet implemented here; no
+private post-quantum DPoP encoding is defined.

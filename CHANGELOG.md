@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.9.1
+
+Fixes:
+
+- Restore algorithm inference for a directly constructed
+  `%ReqDPoP.Key{jwk: jwk, alg: nil}`. Version 0.9.0 accidentally passed `nil`
+  through the declared-algorithm mismatch check and rejected this input. The
+  restored path still enforces a JWK's declared `alg`; a non-nil struct
+  algorithm cannot override it, and a caller option cannot override a
+  nondefault algorithm explicitly selected by a hand-built struct. The
+  inferred RS256 default in `generate(:rs256)` and
+  `load!(unlabeled_rsa_jwk)` remains selectable with `alg: :ps256`, as it was
+  in 0.9.0.
+
+Changed:
+
+- Document that PS256 persistence depends on retaining the JWK `"alg"` member,
+  that unlabeled RSA keys default to RS256, and how to select either algorithm
+  without bypassing declared-algorithm enforcement.
+- Declare `:public_key` as a directly used OTP application. PS256 signing calls
+  its RSA-PSS implementation directly instead of relying on JOSE to start it
+  transitively.
+- Harden the trusted-publishing workflow so verification and staging both use
+  the immutable triggering commit, require that commit to be reachable from
+  `main`, check the lockfile, and treat documentation warnings as failures.
+- Pin the Python Auth0, Authlib, and cryptography verifier versions used by CI,
+  including the independent PS256 verification path.
+
 ## v0.9.0
 
 Added:
