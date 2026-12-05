@@ -2,12 +2,27 @@
 
 ## [Unreleased]
 
+Added:
+
+- Add ES384 DPoP proofs with exact-width P-384 private JWK validation.
+- Add PS384 DPoP proofs with generated RSA-3072 keys, a durable `"alg":
+  "PS384"` JWK label, and explicit SHA-384 MGF1 and 48-byte salt parameters.
+  Unlabeled RSA keys retain the RS256 default but may select PS384 explicitly.
+
 Changed:
 
-- Update deployment guidance to prefer PS256 with a newly generated RSA-3072
-  key when both DPoP peers advertise it, while retaining ES256 for
-  interoperability and identifying PS256 as a classical interim bridge rather
+- Update deployment guidance to prefer a stronger negotiated classical option
+  when both DPoP peers advertise it: ES384 with a newly generated P-384 key,
+  or PS256/PS384 with a newly generated RSA-3072 key. Retain ES256 for
+  interoperability and identify every supported option as classical rather
   than post-quantum protection.
+
+Security:
+
+- Enforce curve-specific ECDSA algorithm matching and keep ES384/PS384
+  opt-in through the same RFC 9449 server-advertisement requirements as the
+  existing nondefault algorithms. Existing defaults and stored keys are not
+  migrated automatically.
 
 ## [0.9.1] - 2026-12-05
 

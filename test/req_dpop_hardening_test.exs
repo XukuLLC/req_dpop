@@ -873,10 +873,38 @@ defmodule ReqDPoPHardeningTest do
       refute Map.has_key?(claims(request), "ath")
     end
 
-    test "rejects key types other than P-256 EC and RSA" do
-      for jwk <- [JOSE.JWK.generate_key({:oct, 32}), JOSE.JWK.generate_key({:ec, "P-384"})] do
+    test "rejects key types other than P-256/P-384 EC and RSA" do
+      for jwk <- [JOSE.JWK.generate_key({:oct, 32}), JOSE.JWK.generate_key({:ec, "P-521"})] do
         assert {:error, %ReqDPoP.Error{reason: :unsupported_key}} =
                  ReqDPoP.proof(key: jwk, htm: :get, htu: "https://api.example.com/r")
+      end
+    end
+
+    test "enforces curve-specific ECDSA algorithms and RSA-only PS384" do
+      p256 = Key.generate(:es256)
+      p384 = Key.generate(:es384)
+
+      for {key, alg, inferred} <- [
+            {p256, :es384, :es256},
+            {p384, :es256, :es384},
+            {p384, :ps384, :es384}
+          ] do
+        assert {:error, %ReqDPoP.Error{reason: {:alg_mismatch, ^alg, ^inferred}}} =
+                 ReqDPoP.proof(key: key, alg: alg, htm: :get, htu: "https://api.example.com/r")
+      end
+
+      p256_map = Key.export(p256)
+      p384_map = Key.export(p384)
+      rsa_map = Key.generate(:rs256) |> Key.export()
+
+      for map <- [
+            Map.put(p256_map, "alg", "ES384"),
+            Map.put(p384_map, "alg", "ES256"),
+            Map.put(p384_map, "alg", "PS384"),
+            Map.put(rsa_map, "alg", "ES384")
+          ] do
+        assert {:error, %ReqDPoP.Error{reason: :unsupported_key}} =
+                 ReqDPoP.proof(key: map, htm: :get, htu: "https://api.example.com/r")
       end
     end
 
@@ -898,6 +926,8 @@ defmodule ReqDPoPHardeningTest do
         Map.merge(private, %{"x" => "AAAA", "y" => "BBBB"}),
         Map.put(private, "d", "AAAA"),
         %{"kty" => "EC", "d" => secret},
+        Key.generate(:es384) |> Key.public_jwk(),
+        Key.generate(:es384) |> Key.export() |> Map.put("x", "AAAA"),
         Key.generate(:rs256) |> Key.public_jwk(),
         Key.generate(:rs256) |> Key.export() |> Map.delete("n")
       ]
@@ -1119,7 +1149,7 @@ defmodule ReqDPoPHardeningTest do
             Map.put(ec_map, "alg", "RS256"),
             Map.put(rsa_map, "alg", "ES256"),
             Map.put(rsa_map, "alg", "HS256"),
-            Map.put(rsa_map, "alg", "PS384")
+            Map.put(rsa_map, "alg", "PS512")
           ] do
         bad_struct = %Key{jwk: JOSE.JWK.from_map(bad_map), alg: nil}
         error = assert_raise ReqDPoP.Error, fn -> Key.load!(bad_struct) end

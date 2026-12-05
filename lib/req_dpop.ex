@@ -17,7 +17,9 @@ defmodule ReqDPoP do
   or an existing registration requires it. Choose an algorithm supported by
   the authorization server's `dpop_signing_alg_values_supported` metadata and
   resource server `WWW-Authenticate: DPoP algs="..."` challenges. ES256,
-  PS256, and RS256 are classical signature algorithms, not post-quantum.
+  ES384, PS256, PS384, and RS256 are classical signature algorithms, not
+  post-quantum. ES384 and PS384 are additive options when advertised; existing
+  defaults do not change.
 
   To use proof-only mode for token endpoint requests, omit `:access_token`.
 
@@ -65,7 +67,7 @@ defmodule ReqDPoP do
   alias ReqDPoP.Key
   alias ReqDPoP.Nonce
 
-  @type alg :: :es256 | :rs256 | :ps256
+  @type alg :: :es256 | :es384 | :rs256 | :ps256 | :ps384
   @type clock :: (-> integer()) | (Req.Request.t() -> integer())
   @type jti :: (-> binary()) | (Req.Request.t() -> binary())
   @type proof_option ::
@@ -97,12 +99,11 @@ defmodule ReqDPoP do
   Options:
 
     * `:key` - required DPoP private key. Accepts `ReqDPoP.Key`, `JOSE.JWK`,
-      or a JWK map. P-256 EC keys sign with ES256, and RSA keys of at least
-      2048 bits sign with PS256 or RS256. PS256 with a new RSA-3072 key is the
-      preferred interim classical hardening step when peers advertise it.
-      Declared JWK `alg` values are
-      enforced: an RSA JWK with `"alg": "PS256"` signs PS256, and mismatched
-      or unsupported declared `alg` values are rejected. See
+      or a JWK map. P-256 and P-384 EC keys sign with ES256 and ES384,
+      respectively; RSA keys of at least 2048 bits sign with PS256, PS384, or
+      RS256. PS256 with a new RSA-3072 key is the preferred interim classical
+      hardening step when peers advertise it. Declared JWK `alg` values are
+      enforced, and mismatched or unsupported values are rejected. See
       `ReqDPoP.Key.load!/1`.
     * `:access_token` - optional token string or function. When present, the
       plugin adds `Authorization: DPoP ...` and computes the proof `ath` claim.
@@ -116,9 +117,10 @@ defmodule ReqDPoP do
     * `:clock` - injectable Unix-second clock for tests.
     * `:jti` - injectable JTI generator for tests.
     * `:alg` - optional. Must match the key type and any declared JWK `alg`
-      member: `:es256` for P-256 EC keys, or `:ps256` and `:rs256` for RSA
-      keys. Unlabeled RSA JWKs and `generate(:rs256)` default to RS256 for
-      compatibility but allow selecting PS256. A nondefault algorithm
+      member: `:es256` for P-256 EC keys, `:es384` for P-384 EC keys, or
+      `:ps256`, `:ps384`, and `:rs256` for RSA keys. Unlabeled RSA JWKs and
+      `generate(:rs256)` default to RS256 for compatibility but allow selecting
+      either RSA-PSS algorithm. A nondefault algorithm
       explicitly selected in a hand-built `%ReqDPoP.Key{}` is authoritative
       and a conflicting option is rejected. Choose an algorithm accepted by
       the server's `dpop_signing_alg_values_supported` metadata and
@@ -431,24 +433,15 @@ defmodule ReqDPoP do
     sign_proof(config.key, config.alg, header, claims)
   end
 
-  # RFC 7518 section 3.5 fixes the PS256 salt length to the SHA-256 output
-  # length. JOSE and OTP normally use that hash-length default; pass the value
-  # and MGF1 digest explicitly so proof generation does not depend on defaults.
+  # RFC 7518 section 3.5 fixes RSA-PSS salt length to the hash output length.
+  # JOSE and OTP normally use that default; pass the value and MGF1 digest
+  # explicitly so proof generation does not depend on defaults.
   defp sign_proof(key, :ps256, header, claims) do
-    protected = header |> JSON.encode!() |> encode64()
-    payload = claims |> JSON.encode!() |> encode64()
-    signing_input = protected <> "." <> payload
+    sign_pss_proof(key, header, claims, :sha256, 32)
+  end
 
-    private_key = key |> Key.jose_jwk() |> JOSE.JWK.to_key() |> elem(1)
-
-    signature =
-      :public_key.sign(signing_input, :sha256, private_key,
-        rsa_padding: :rsa_pkcs1_pss_padding,
-        rsa_pss_saltlen: 32,
-        rsa_mgf1_md: :sha256
-      )
-
-    signing_input <> "." <> encode64(signature)
+  defp sign_proof(key, :ps384, header, claims) do
+    sign_pss_proof(key, header, claims, :sha384, 48)
   end
 
   defp sign_proof(key, _alg, header, claims) do
@@ -457,6 +450,23 @@ defmodule ReqDPoP do
     |> JOSE.JWT.sign(header, claims)
     |> JOSE.JWS.compact()
     |> elem(1)
+  end
+
+  defp sign_pss_proof(key, header, claims, digest, salt_length) do
+    protected = header |> JSON.encode!() |> encode64()
+    payload = claims |> JSON.encode!() |> encode64()
+    signing_input = protected <> "." <> payload
+
+    private_key = key |> Key.jose_jwk() |> JOSE.JWK.to_key() |> elem(1)
+
+    signature =
+      :public_key.sign(signing_input, digest, private_key,
+        rsa_padding: :rsa_pkcs1_pss_padding,
+        rsa_pss_saltlen: salt_length,
+        rsa_mgf1_md: digest
+      )
+
+    signing_input <> "." <> encode64(signature)
   end
 
   defp encode64(value) when is_binary(value), do: Base.url_encode64(value, padding: false)
