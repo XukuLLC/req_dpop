@@ -10,7 +10,7 @@ defmodule ReqDPoP.Key do
 
   alias ReqDPoP.Error
 
-  @type alg :: :es256 | :rs256 | :ps256
+  @type alg :: :es256 | :es384 | :rs256 | :ps256 | :ps384
   @type t :: %__MODULE__{
           jwk: JOSE.JWK.t(),
           alg: alg() | nil,
@@ -22,28 +22,39 @@ defmodule ReqDPoP.Key do
 
   # RFC 7518 sections 3.3 and 3.5: RSA signing keys MUST be at least 2048 bits.
   @min_rsa_bits 2048
-  @ps256_rsa_bits 3072
+  @ps_rsa_bits 3072
 
   @doc """
-  Generates a private signing key for `:es256`, `:ps256`, or `:rs256`.
+  Generates a private signing key for `:es256`, `:es384`, `:ps256`, `:ps384`,
+  or `:rs256`.
 
   When the authorization and resource servers advertise PS256, `:ps256` is
   the preferred interim classical hardening step and generates a 3072-bit key
   with `"alg": "PS256"`. Keep `:es256` when peer support or an existing
   registration requires it. `:rs256` continues to generate a 2048-bit key for
-  compatibility. None of these algorithms is post-quantum.
+  compatibility. Existing defaults remain `:es256` for P-256 and `:rs256` for
+  unlabeled RSA keys. `:es384` provides P-384/SHA-384, while `:ps384` generates
+  a 3072-bit RSA key labeled `"PS384"`. None of these algorithms is
+  post-quantum.
 
-  Choose an algorithm advertised by the authorization server's
+  Choose the algorithm only when it is advertised by the authorization server's
   `dpop_signing_alg_values_supported` metadata and resource server
-  `WWW-Authenticate: DPoP algs="..."` challenges. All three algorithms are
-  classical (not post-quantum); do not select PS256 without negotiating
-  support.
+  `WWW-Authenticate: DPoP algs="..."` challenges. All five algorithms are
+  classical; do not select PS256, ES384, or PS384 without negotiating support.
   """
   @spec generate(alg()) :: t()
   def generate(:es256) do
     %__MODULE__{
       jwk: JOSE.JWK.generate_key({:ec, "P-256"}),
       alg: :es256,
+      alg_source: :inferred
+    }
+  end
+
+  def generate(:es384) do
+    %__MODULE__{
+      jwk: JOSE.JWK.generate_key({:ec, "P-384"}),
+      alg: :es384,
       alg_source: :inferred
     }
   end
@@ -58,11 +69,20 @@ defmodule ReqDPoP.Key do
 
   def generate(:ps256) do
     jwk =
-      {:rsa, @ps256_rsa_bits}
+      {:rsa, @ps_rsa_bits}
       |> JOSE.JWK.generate_key()
       |> put_alg("PS256")
 
     %__MODULE__{jwk: jwk, alg: :ps256, alg_source: :declared}
+  end
+
+  def generate(:ps384) do
+    jwk =
+      {:rsa, @ps_rsa_bits}
+      |> JOSE.JWK.generate_key()
+      |> put_alg("PS384")
+
+    %__MODULE__{jwk: jwk, alg: :ps384, alg_source: :declared}
   end
 
   def generate(alg) do
@@ -75,27 +95,29 @@ defmodule ReqDPoP.Key do
   Loads a `ReqDPoP.Key` from a key struct, `JOSE.JWK`, or JWK map.
 
   The key must be a complete private signing key: a P-256 EC key with 32-byte
-  `x`, `y`, and `d`, or an RSA key of at least 2048 bits with `n`, `e`, and
-  `d`. A JWK that carries `use` or `key_ops` (RFC 7517 sections 4.2 and 4.3)
-  must allow signing: `use` must be `"sig"`, and `key_ops` must be a list of
-  strings that contains `"sign"`.
+  coordinates and private value, a P-384 EC key with 48-byte coordinates and
+  private value, or an RSA key of at least 2048 bits with `n`, `e`, and `d`.
+  A JWK that carries `use` or `key_ops` (RFC 7517 sections 4.2 and 4.3) must
+  allow signing: `use` must be `"sig"`, and `key_ops` must be a list of strings
+  that contains `"sign"`.
 
-  A JWK `alg` member, when present, is enforced: `"ES256"` for P-256 EC and
-  `"PS256"` or `"RS256"` for RSA. Starting in 0.9.0, an RSA JWK declaring
+  A JWK `alg` member, when present, is enforced: `"ES256"` for P-256 EC,
+  `"ES384"` for P-384 EC, and `"PS256"`, `"PS384"`, or `"RS256"` for RSA.
+  Starting in 0.9.0, an RSA JWK declaring
   `"alg": "PS256"` loads as `:ps256` and signs PS256 proofs, while mismatched
   or unsupported declared `alg` values raise `ReqDPoP.Error` with reason
   `:unsupported_key`. Unlabeled RSA JWKs default to `:rs256` for compatibility;
-  callers can select `:ps256` with the `:alg` option. Passing
+  callers can select `:ps256` or `:ps384` with the `:alg` option. Passing
   `%ReqDPoP.Key{jwk: jwk, alg: nil}` infers the algorithm from the JWK while
   still enforcing any declared JWK `alg`; 0.9.1 restores this direct-struct
   behavior after 0.9.0 rejected it. The RS256 default retained by
   `generate(:rs256)` or by loading an unlabeled RSA JWK remains selectable, so
-  callers can later request PS256. A nondefault algorithm in a hand-built
-  struct is instead an explicit selection: it must be compatible with the key
-  type and, when the JWK declares `alg`, agree with that declaration. A
-  conflicting caller `:alg` option cannot override it. A key with no usage
-  members is accepted. Anything else raises `ReqDPoP.Error` with reason
-  `:invalid_key`, `:unsupported_key`, or
+  callers can later request PS256 or PS384. A nondefault algorithm in a
+  hand-built struct is instead an explicit selection: it must be compatible
+  with the key type and, when the JWK declares `alg`, agree with that
+  declaration. A conflicting caller `:alg` option cannot override it. A key
+  with no usage members is accepted. Anything else raises `ReqDPoP.Error` with
+  reason `:invalid_key`, `:unsupported_key`, or
   `{:alg_mismatch, requested, key_alg}`. Error messages never include key
   material.
   """
@@ -136,10 +158,10 @@ defmodule ReqDPoP.Key do
   Exports the private JWK as a map.
 
   This preserves members already carried by the JWK; it does not synthesize an
-  `"alg"` member from the surrounding `%ReqDPoP.Key{}`. A PS256 selection held
-  only in a hand-built struct is therefore not durable across export/load. For
-  durable PS256 persistence, store a JWK whose own `"alg"` is `"PS256"` (as
-  `generate(:ps256)` does).
+  `"alg"` member from the surrounding `%ReqDPoP.Key{}`. A PS256 or PS384
+  selection held only in a hand-built struct is therefore not durable across
+  export/load. For durable RSA-PSS persistence, store a JWK whose own `"alg"`
+  is `"PS256"` or `"PS384"` (as the corresponding generator does).
   """
   @spec export(t()) :: map()
   def export(%__MODULE__{jwk: jwk}) do
@@ -200,8 +222,10 @@ defmodule ReqDPoP.Key do
 
   @doc false
   def alg_name(:es256), do: "ES256"
+  def alg_name(:es384), do: "ES384"
   def alg_name(:rs256), do: "RS256"
   def alg_name(:ps256), do: "PS256"
+  def alg_name(:ps384), do: "PS384"
 
   def alg_name(alg) do
     raise Error,
@@ -239,12 +263,22 @@ defmodule ReqDPoP.Key do
 
   defp validate!(%{"kty" => "EC", "crv" => "P-256"} = map) do
     check!(
-      coordinate?(map["x"]) and coordinate?(map["y"]),
+      coordinate?(map["x"], 32) and coordinate?(map["y"], 32),
       "P-256 key needs 32-byte x and y coordinates"
     )
 
-    check!(coordinate?(map["d"]), "expected a private key: P-256 key needs a 32-byte d")
+    check!(coordinate?(map["d"], 32), "expected a private key: P-256 key needs a 32-byte d")
     infer_alg!(map, :es256)
+  end
+
+  defp validate!(%{"kty" => "EC", "crv" => "P-384"} = map) do
+    check!(
+      coordinate?(map["x"], 48) and coordinate?(map["y"], 48),
+      "P-384 key needs 48-byte x and y coordinates"
+    )
+
+    check!(coordinate?(map["d"], 48), "expected a private key: P-384 key needs a 48-byte d")
+    infer_alg!(map, :es384)
   end
 
   defp validate!(%{"kty" => "RSA"} = map) do
@@ -266,15 +300,17 @@ defmodule ReqDPoP.Key do
   defp validate!(_map) do
     raise Error,
       reason: :unsupported_key,
-      message: "unsupported DPoP key; use a P-256 EC key or an RSA key"
+      message: "unsupported DPoP key; use a P-256/P-384 EC key or an RSA key"
   end
 
   defp infer_alg!(map, default) do
     case {default, Map.fetch(map, "alg")} do
       {alg, :error} -> {alg, :inferred}
       {:es256, {:ok, "ES256"}} -> {:es256, :declared}
+      {:es384, {:ok, "ES384"}} -> {:es384, :declared}
       {:rs256, {:ok, "RS256"}} -> {:rs256, :declared}
       {:rs256, {:ok, "PS256"}} -> {:ps256, :declared}
+      {:rs256, {:ok, "PS384"}} -> {:ps384, :declared}
       _other -> unsupported_jwk_alg!()
     end
   end
@@ -286,7 +322,12 @@ defmodule ReqDPoP.Key do
   end
 
   defp compatible_alg?(%{"kty" => "EC", "crv" => "P-256"}, :es256), do: true
-  defp compatible_alg?(%{"kty" => "RSA"}, alg) when alg in [:rs256, :ps256], do: true
+  defp compatible_alg?(%{"kty" => "EC", "crv" => "P-384"}, :es384), do: true
+
+  defp compatible_alg?(%{"kty" => "RSA"}, alg)
+       when alg in [:rs256, :ps256, :ps384],
+       do: true
+
   defp compatible_alg?(_map, _alg), do: false
 
   defp declared_alg_allows?(map, alg) do
@@ -330,11 +371,14 @@ defmodule ReqDPoP.Key do
   defp check!(true, _message), do: :ok
   defp check!(false, message), do: raise(Error, reason: :invalid_key, message: message)
 
-  defp coordinate?(value) when is_binary(value) do
-    match?({:ok, <<_::256>>}, Base.url_decode64(value, padding: false))
+  defp coordinate?(value, expected_bytes) when is_binary(value) do
+    case Base.url_decode64(value, padding: false) do
+      {:ok, decoded} -> byte_size(decoded) == expected_bytes
+      :error -> false
+    end
   end
 
-  defp coordinate?(_value), do: false
+  defp coordinate?(_value, _expected_bytes), do: false
 
   defp modulus_bits(value) when is_binary(value) do
     case Base.url_decode64(value, padding: false) do

@@ -83,6 +83,47 @@ defmodule ReqDPoPTest do
            )
   end
 
+  test "supports ES384 proofs with generated P-384 keys" do
+    key = Key.generate(:es384)
+    proof = proof!(key: key)
+    protected = protected(proof)
+
+    assert protected.alg == {:jose_jws_alg_ecdsa, :ES384}
+    assert protected.fields["jwk"] == Key.proof_jwk(key)
+    assert Key.export(key)["crv"] == "P-384"
+    assert {true, _jwt, _jws} = JOSE.JWT.verify_strict(Key.jose_jwk(key), ["ES384"], proof)
+  end
+
+  test "supports PS384 proofs with generated RSA-3072 keys and fixed PSS parameters" do
+    key = Key.generate(:ps384)
+    proof = proof!(key: key)
+    protected = protected(proof)
+
+    assert protected.alg == {:jose_jws_alg_rsa_pss, :PS384}
+    assert protected.fields["jwk"] == Key.proof_jwk(key)
+    assert rsa_bits(Key.export(key)["n"]) == 3072
+    assert {true, _jwt, _jws} = JOSE.JWT.verify_strict(Key.jose_jwk(key), ["PS384"], proof)
+
+    [encoded_header, encoded_payload, encoded_signature] = String.split(proof, ".", parts: 3)
+    signature = Base.url_decode64!(encoded_signature, padding: false)
+    public_key = key |> Key.jose_jwk() |> JOSE.JWK.to_public() |> JOSE.JWK.to_key() |> elem(1)
+    signing_input = encoded_header <> "." <> encoded_payload
+
+    assert :jose_jwa_pkcs1.rsassa_pss_verify(:sha384, signing_input, signature, 48, public_key)
+
+    assert :public_key.verify(signing_input, :sha384, signature, public_key,
+             rsa_padding: :rsa_pkcs1_pss_padding,
+             rsa_pss_saltlen: 48,
+             rsa_mgf1_md: :sha384
+           )
+
+    refute :public_key.verify(signing_input, :sha384, signature, public_key,
+             rsa_padding: :rsa_pkcs1_pss_padding,
+             rsa_pss_saltlen: 32,
+             rsa_mgf1_md: :sha384
+           )
+  end
+
   test "thumbprint is stable across loaded key material" do
     key = Key.generate(:es256)
     exported = Key.export(key)
@@ -100,6 +141,19 @@ defmodule ReqDPoPTest do
     proof = proof!(key: key)
 
     assert protected(proof).alg == {:jose_jws_alg_ecdsa, :ES256}
+  end
+
+  test "loaded ES384 key material keeps its algorithm" do
+    key =
+      :es384
+      |> Key.generate()
+      |> Key.export()
+      |> Key.load!()
+
+    proof = proof!(key: key)
+
+    assert key.alg == :es384
+    assert protected(proof).alg == {:jose_jws_alg_ecdsa, :ES384}
   end
 
   test "loaded RS256 key material keeps its algorithm" do
@@ -127,7 +181,20 @@ defmodule ReqDPoPTest do
     assert protected(proof).alg == {:jose_jws_alg_rsa_pss, :PS256}
   end
 
-  test "generated and loaded unlabeled RSA keys default to RS256 and permit explicit PS256" do
+  test "exported PS384 key material keeps its algorithm" do
+    key =
+      :ps384
+      |> Key.generate()
+      |> Key.export()
+      |> Key.load!()
+
+    proof = proof!(key: key)
+
+    assert key.alg == :ps384
+    assert protected(proof).alg == {:jose_jws_alg_rsa_pss, :PS384}
+  end
+
+  test "generated and loaded unlabeled RSA keys default to RS256 and permit explicit RSA-PSS" do
     generated = Key.generate(:rs256)
     jwk = generated |> Key.export() |> Map.delete("alg")
     loaded = Key.load!(jwk)
@@ -136,8 +203,10 @@ defmodule ReqDPoPTest do
     assert loaded.alg == :rs256
 
     for key <- [jwk, loaded, generated, legacy_struct] do
-      proof = proof!(key: key, alg: :ps256)
-      assert protected(proof).alg == {:jose_jws_alg_rsa_pss, :PS256}
+      for {alg, jose_alg} <- [ps256: :PS256, ps384: :PS384] do
+        proof = proof!(key: key, alg: alg)
+        assert protected(proof).alg == {:jose_jws_alg_rsa_pss, jose_alg}
+      end
     end
   end
 
@@ -358,6 +427,55 @@ defmodule ReqDPoPTest do
     assert accepted_ps256.status == 200
     assert_receive {:challenge, :use_dpop_nonce}
     assert_receive {:accepted, %{"jti" => "selected-ps256-jti", "nonce" => "ps256-server-nonce"}}
+  end
+
+  test "ES384 and PS384 proofs satisfy an explicitly advertised server policy" do
+    access_token = "access-token"
+    metadata = %{"dpop_signing_alg_values_supported" => ["ES384", "PS384"]}
+
+    adapter =
+      ReqDPoP.RFC9449Server.adapter(
+        access_token: access_token,
+        allowed_algs: metadata["dpop_signing_alg_values_supported"],
+        notify: self()
+      )
+
+    for {alg, jti} <- [es384: "selected-es384-jti", ps384: "selected-ps384-jti"] do
+      response =
+        Req.new(base_url: "https://api.example.com", adapter: adapter, retry: false)
+        |> ReqDPoP.attach(
+          key: Key.generate(alg),
+          access_token: access_token,
+          clock: fn -> @iat end,
+          jti: fn -> jti end
+        )
+        |> Req.get!(url: "/resource")
+
+      assert response.status == 200
+      assert_receive {:accepted, %{"jti" => ^jti}}
+    end
+  end
+
+  test "Attesto independently verifies ES384 and PS384 proofs" do
+    for alg <- [:es384, :ps384] do
+      proof =
+        ReqDPoP.proof!(
+          key: Key.generate(alg),
+          htm: :get,
+          htu: "https://api.example.com/resource",
+          access_token: "access-token",
+          clock: fn -> @iat end,
+          jti: fn -> "attesto-#{alg}-jti" end
+        )
+
+      assert {:ok, %{jti: "attesto-" <> _}} =
+               DPoP.verify_proof(proof,
+                 http_method: "GET",
+                 http_uri: "https://api.example.com/resource",
+                 access_token: "access-token",
+                 now: @iat
+               )
+    end
   end
 
   test "resource request proof is accepted by Auth0's Python DPoP verifier" do

@@ -41,14 +41,16 @@ OTP 26 has received no security patches since OTP 29.0 shipped.
 For new deployments, prefer a fully patched OTP 29 runtime linked to OpenSSL
 3.5 or later and RFC 10024 hybrid TLS.
 
-All DPoP proof signing algorithms supported by this package — ES256, PS256
-(even with newly generated RSA-3072 keys), and RS256 — are **classical**
-signature algorithms and are **not post-quantum**. During the current
-transition, prefer PS256 with a newly generated RSA-3072 key when the
+All DPoP proof signing algorithms supported by this package — ES256, ES384,
+PS256, PS384 (including newly generated RSA-3072 keys), and RS256 — are
+**classical** signature algorithms and are **not post-quantum**. During the
+current transition, prefer PS256 with a newly generated RSA-3072 key when the
 authorization and resource servers advertise PS256. This is a classical,
 FAPI-compatible interim bridge, not post-quantum protection. Keep ES256 when
-peer support or an existing registration requires it; do not select PS256
-without negotiating support.
+peer support or an existing registration requires it. ES384 and PS384 are
+additive options only when both peers advertise them; existing defaults do not
+change. Generate a new key for a new algorithm rather than relabeling stored
+key material.
 
 DPoP proof signing does not replace TLS protection, and hybrid TLS does not
 upgrade the proof-signing key. RFC 9964 ML-DSA is not yet implemented here; no
