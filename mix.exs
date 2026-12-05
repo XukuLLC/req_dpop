@@ -2,7 +2,7 @@ defmodule ReqDPoP.MixProject do
   @moduledoc false
   use Mix.Project
 
-  @version "0.9.0"
+  @version "0.9.1"
   @url "https://github.com/XukuLLC/req_dpop"
   @maintainers ["Neil Berkman"]
 
@@ -33,7 +33,7 @@ defmodule ReqDPoP.MixProject do
 
   def application do
     [
-      extra_applications: [:crypto, :logger]
+      extra_applications: [:crypto, :logger, :public_key]
     ]
   end
 

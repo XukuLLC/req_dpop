@@ -4,13 +4,19 @@ defmodule ReqDPoP do
 
   Attach the plugin to a `Req.Request` with `attach/2`:
 
-      key = ReqDPoP.Key.generate(:ps256)
+      key = ReqDPoP.Key.generate(:es256)
 
       client =
         Req.new(base_url: "https://api.example.com")
         |> ReqDPoP.attach(key: key, access_token: access_token)
 
       Req.get!(client, url: "/resource")
+
+  Prefer `:es256` for general deployments, or `:ps256` when existing policy
+  requires RSA. Choose an algorithm supported by the authorization server's
+  `dpop_signing_alg_values_supported` metadata and resource server
+  `WWW-Authenticate: DPoP algs="..."` challenges. ES256, PS256, and RS256 are
+  classical signature algorithms, not post-quantum.
 
   To use proof-only mode for token endpoint requests, omit `:access_token`.
 
@@ -90,9 +96,12 @@ defmodule ReqDPoP do
   Options:
 
     * `:key` - required DPoP private key. Accepts `ReqDPoP.Key`, `JOSE.JWK`,
-      or a JWK map. P-256 EC keys sign with ES256 and RSA keys of at least
-      2048 bits sign with PS256 or RS256. New RSA keys should use PS256.
-      See `ReqDPoP.Key.load!/1`.
+      or a JWK map. P-256 EC keys sign with ES256 (preferred for general use)
+      and RSA keys of at least 2048 bits sign with PS256 (preferred when
+      existing policy requires RSA) or RS256. Declared JWK `alg` values are
+      enforced: an RSA JWK with `"alg": "PS256"` signs PS256, and mismatched
+      or unsupported declared `alg` values are rejected. See
+      `ReqDPoP.Key.load!/1`.
     * `:access_token` - optional token string or function. When present, the
       plugin adds `Authorization: DPoP ...` and computes the proof `ath` claim.
       An empty string is treated as no token. The function runs once per
@@ -104,9 +113,14 @@ defmodule ReqDPoP do
     * `:max_nonce_retries` - defaults to `1`, counted per origin.
     * `:clock` - injectable Unix-second clock for tests.
     * `:jti` - injectable JTI generator for tests.
-    * `:alg` - optional. Must match the key type and any JWK `alg` member:
-      `:es256` for P-256 EC keys, or `:ps256` (recommended) and `:rs256` for
-      RSA keys. An unlabeled RSA JWK defaults to RS256 for compatibility.
+    * `:alg` - optional. Must match the key type and any declared JWK `alg`
+      member: `:es256` for P-256 EC keys, or `:ps256` and `:rs256` for RSA
+      keys. Unlabeled RSA JWKs and `generate(:rs256)` default to RS256 for
+      compatibility but allow selecting PS256. A nondefault algorithm
+      explicitly selected in a hand-built `%ReqDPoP.Key{}` is authoritative
+      and a conflicting option is rejected. Choose an algorithm accepted by
+      the server's `dpop_signing_alg_values_supported` metadata and
+      `WWW-Authenticate` `algs` challenges.
     * `:origin` - optional `http` or `https` origin, such as
       `"https://api.example.com"`, signed into `htu` in place of the scheme,
       host and port of the URL the request is sent to. The request path is
@@ -416,8 +430,8 @@ defmodule ReqDPoP do
   end
 
   # RFC 7518 section 3.5 fixes the PS256 salt length to the SHA-256 output
-  # length. erlang-jose 1.11 delegates signing to OpenSSL's maximum-salt
-  # default, so sign this algorithm directly with the required parameters.
+  # length. JOSE and OTP normally use that hash-length default; pass the value
+  # and MGF1 digest explicitly so proof generation does not depend on defaults.
   defp sign_proof(key, :ps256, header, claims) do
     protected = header |> JSON.encode!() |> encode64()
     payload = claims |> JSON.encode!() |> encode64()

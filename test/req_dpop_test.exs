@@ -127,13 +127,18 @@ defmodule ReqDPoPTest do
     assert protected(proof).alg == {:jose_jws_alg_rsa_pss, :PS256}
   end
 
-  test "an unlabeled RSA key defaults to RS256 and permits explicit PS256" do
-    jwk = Key.generate(:rs256) |> Key.export() |> Map.delete("alg")
+  test "generated and loaded unlabeled RSA keys default to RS256 and permit explicit PS256" do
+    generated = Key.generate(:rs256)
+    jwk = generated |> Key.export() |> Map.delete("alg")
+    loaded = Key.load!(jwk)
+    legacy_struct = %Key{jwk: Key.jose_jwk(generated), alg: :rs256}
 
-    assert Key.load!(jwk).alg == :rs256
+    assert loaded.alg == :rs256
 
-    proof = proof!(key: jwk, alg: :ps256)
-    assert protected(proof).alg == {:jose_jws_alg_rsa_pss, :PS256}
+    for key <- [jwk, loaded, generated, legacy_struct] do
+      proof = proof!(key: key, alg: :ps256)
+      assert protected(proof).alg == {:jose_jws_alg_rsa_pss, :PS256}
+    end
   end
 
   test "attaches DPoP and Authorization headers" do
@@ -263,6 +268,98 @@ defmodule ReqDPoPTest do
     assert verified.proof.htu == "https://api.example.com/resource"
   end
 
+  test "selecting an algorithm from server metadata and WWW-Authenticate algs satisfies server policy" do
+    access_token = "access-token"
+    ps256_jwk = Key.generate(:ps256) |> Key.export()
+    es256_key = Key.generate(:es256)
+    unlabeled_rsa = Key.generate(:rs256) |> Key.export() |> Map.delete("alg")
+
+    # 0.9 upgrade behavior: a persisted RSA JWK with declared "alg": "PS256" now
+    # signs PS256, so a server whose metadata/challenge excludes PS256 rejects it
+    # with WWW-Authenticate: DPoP algs="ES256 RS256", error="invalid_dpop_proof".
+    es256_rs256_metadata = %{"dpop_signing_alg_values_supported" => ["ES256", "RS256"]}
+
+    es256_rs256_adapter =
+      ReqDPoP.RFC9449Server.adapter(
+        access_token: access_token,
+        allowed_algs: es256_rs256_metadata["dpop_signing_alg_values_supported"],
+        notify: self()
+      )
+
+    rejected =
+      Req.new(base_url: "https://api.example.com", adapter: es256_rs256_adapter, retry: false)
+      |> ReqDPoP.attach(
+        key: ps256_jwk,
+        access_token: access_token,
+        clock: fn -> @iat end,
+        jti: fn -> "rejected-ps256-jti" end
+      )
+      |> Req.get!(url: "/resource")
+
+    assert rejected.status == 401
+    assert_receive {:rejected, :invalid_alg}
+
+    assert Req.Response.get_header(rejected, "www-authenticate") == [
+             ~s(DPoP algs="ES256 RS256", error="invalid_dpop_proof")
+           ]
+
+    # Choosing ES256 (preferred general algorithm) or RS256 from the advertised
+    # dpop_signing_alg_values_supported / challenge algs succeeds.
+    accepted_es256 =
+      Req.new(base_url: "https://api.example.com", adapter: es256_rs256_adapter, retry: false)
+      |> ReqDPoP.attach(
+        key: es256_key,
+        access_token: access_token,
+        clock: fn -> @iat end,
+        jti: fn -> "selected-es256-jti" end
+      )
+      |> Req.get!(url: "/resource")
+
+    assert accepted_es256.status == 200
+    assert_receive {:accepted, %{"jti" => "selected-es256-jti"}}
+
+    accepted_rs256 =
+      Req.new(base_url: "https://api.example.com", adapter: es256_rs256_adapter, retry: false)
+      |> ReqDPoP.attach(
+        key: unlabeled_rsa,
+        alg: :rs256,
+        access_token: access_token,
+        clock: fn -> @iat end,
+        jti: fn -> "selected-rs256-jti" end
+      )
+      |> Req.get!(url: "/resource")
+
+    assert accepted_rs256.status == 200
+    assert_receive {:accepted, %{"jti" => "selected-rs256-jti"}}
+
+    # When server metadata / challenge algs advertise PS256 (e.g. FAPI/RSA policy),
+    # a PS256 key satisfies the server including across a WWW-Authenticate algs +
+    # use_dpop_nonce challenge retry.
+    ps256_metadata = %{"dpop_signing_alg_values_supported" => ["ES256", "PS256"]}
+
+    ps256_adapter =
+      ReqDPoP.RFC9449Server.adapter(
+        access_token: access_token,
+        allowed_algs: ps256_metadata["dpop_signing_alg_values_supported"],
+        nonce: "ps256-server-nonce",
+        notify: self()
+      )
+
+    accepted_ps256 =
+      Req.new(base_url: "https://api.example.com", adapter: ps256_adapter, retry: false)
+      |> ReqDPoP.attach(
+        key: ps256_jwk,
+        access_token: access_token,
+        clock: fn -> @iat end,
+        jti: fn -> "selected-ps256-jti" end
+      )
+      |> Req.get!(url: "/resource")
+
+    assert accepted_ps256.status == 200
+    assert_receive {:challenge, :use_dpop_nonce}
+    assert_receive {:accepted, %{"jti" => "selected-ps256-jti", "nonce" => "ps256-server-nonce"}}
+  end
+
   test "resource request proof is accepted by Auth0's Python DPoP verifier" do
     case auth0_python() do
       {:ok, python} ->
@@ -301,6 +398,48 @@ defmodule ReqDPoPTest do
 
       {:skip, reason} ->
         skip_interop("Auth0 Python DPoP verifier", reason)
+    end
+  end
+
+  test "PS256 proof is accepted by Python Authlib's independent JWS verifier" do
+    case auth0_python() do
+      {:ok, python} ->
+        key = Key.generate(:ps256)
+        access_token = "access-token"
+        parent = self()
+        now = System.system_time(:second)
+
+        adapter = fn request ->
+          send(parent, {:request, request})
+          {request, %Req.Response{status: 200}}
+        end
+
+        Req.new(base_url: "https://api.example.com", adapter: adapter)
+        |> ReqDPoP.attach(
+          key: key,
+          access_token: access_token,
+          clock: fn -> now end,
+          jti: fn -> "authlib-python-ps256-jti" end
+        )
+        |> Req.get!(url: "/resource")
+
+        assert_receive {:request, request}
+
+        assert {:ok, claims} =
+                 auth0_verify_dpop(python,
+                   mode: "verify_jws",
+                   alg: "PS256",
+                   jwk: Key.public_jwk(key),
+                   proof: request |> Req.Request.get_header("dpop") |> List.first()
+                 )
+
+        assert claims["ath"] == ReqDPoP.ath(access_token)
+        assert claims["htm"] == "GET"
+        assert claims["htu"] == "https://api.example.com/resource"
+        assert claims["jti"] == "authlib-python-ps256-jti"
+
+      {:skip, reason} ->
+        skip_interop("Python Authlib PS256 JWS verifier", reason)
     end
   end
 
@@ -828,9 +967,14 @@ defmodule ReqDPoPTest do
         {:skip, "Auth0 verifier helper not found"}
 
       true ->
-        case System.cmd(python, ["-c", "import auth0_api_python"], stderr_to_stdout: true) do
-          {_output, 0} -> {:ok, python}
-          {output, _status} -> {:skip, "auth0-api-python unavailable: #{String.trim(output)}"}
+        case System.cmd(python, ["-c", "import auth0_api_python; import authlib"],
+               stderr_to_stdout: true
+             ) do
+          {_output, 0} ->
+            {:ok, python}
+
+          {output, _status} ->
+            {:skip, "Auth0 verifier dependencies unavailable: #{String.trim(output)}"}
         end
     end
   end

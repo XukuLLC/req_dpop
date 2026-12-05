@@ -966,7 +966,169 @@ defmodule ReqDPoPHardeningTest do
 
       hand_built = %Key{jwk: JOSE.JWK.from_map(rs256), alg: :ps256}
 
-      assert_raise ReqDPoP.Error, fn -> Key.load!(hand_built) end
+      error = assert_raise ReqDPoP.Error, fn -> Key.load!(hand_built) end
+      assert error.reason == {:alg_mismatch, :ps256, :rs256}
+
+      hand_built_ps256 = %Key{jwk: Key.jose_jwk(ps256), alg: :rs256}
+
+      error = assert_raise ReqDPoP.Error, fn -> Key.load!(hand_built_ps256) end
+      assert error.reason == {:alg_mismatch, :rs256, :ps256}
+
+      unlabeled_ec = Key.generate(:es256) |> Key.export() |> Map.delete("alg")
+      incompatible = %Key{jwk: JOSE.JWK.from_map(unlabeled_ec), alg: :ps256}
+
+      error = assert_raise ReqDPoP.Error, fn -> Key.load!(incompatible) end
+      assert error.reason == {:alg_mismatch, :ps256, :es256}
+    end
+
+    test "does not let an option override an algorithm selected by a key struct" do
+      unlabeled_rsa = Key.generate(:rs256) |> Key.export() |> Map.delete("alg")
+      selected = %Key{jwk: JOSE.JWK.from_map(unlabeled_rsa), alg: :ps256}
+
+      assert {:error, %ReqDPoP.Error{reason: {:alg_mismatch, :rs256, :ps256}}} =
+               ReqDPoP.proof(
+                 key: selected,
+                 alg: :rs256,
+                 htm: :get,
+                 htu: "https://api.example.com/r"
+               )
+
+      assert {:ok, proof} =
+               ReqDPoP.proof(
+                 key: selected,
+                 alg: :ps256,
+                 htm: :get,
+                 htu: "https://api.example.com/r"
+               )
+
+      assert JOSE.JWT.peek_protected(proof).alg == {:jose_jws_alg_rsa_pss, :PS256}
+    end
+
+    test "a struct-only PS256 selection is not persisted by export and PEM round trips lose the JWK label" do
+      unlabeled_rsa = Key.generate(:rs256) |> Key.export() |> Map.delete("alg")
+      selected = Key.load!(%Key{jwk: JOSE.JWK.from_map(unlabeled_rsa), alg: :ps256})
+
+      exported = Key.export(selected)
+      refute Map.has_key?(exported, "alg")
+      assert Key.load!(exported).alg == :rs256
+
+      durable = Map.put(exported, "alg", "PS256")
+      assert Key.load!(durable).alg == :ps256
+
+      generated = Key.generate(:ps256)
+      {_modules, pem} = generated |> Key.jose_jwk() |> JOSE.JWK.to_pem()
+      from_pem = JOSE.JWK.from_pem(pem)
+
+      refute Map.has_key?(from_pem |> JOSE.JWK.to_map() |> elem(1), "alg")
+      assert Key.load!(from_pem).alg == :rs256
+    end
+
+    test "an explicit nil :alg option is not an inference request" do
+      unlabeled_rsa = Key.generate(:rs256) |> Key.export() |> Map.delete("alg")
+
+      assert {:error, %ReqDPoP.Error{reason: {:alg_mismatch, nil, :rs256}}} =
+               ReqDPoP.proof(
+                 key: unlabeled_rsa,
+                 alg: nil,
+                 htm: :get,
+                 htu: "https://api.example.com/r"
+               )
+    end
+
+    test "Key.load!/1 infers the algorithm for %ReqDPoP.Key{jwk: jwk, alg: nil} while enforcing declared JWK alg" do
+      unlabeled_ec_jwk =
+        Key.generate(:es256) |> Key.export() |> Map.delete("alg") |> JOSE.JWK.from_map()
+
+      labeled_ec_jwk =
+        Key.generate(:es256) |> Key.export() |> Map.put("alg", "ES256") |> JOSE.JWK.from_map()
+
+      unlabeled_rsa_jwk =
+        Key.generate(:rs256) |> Key.export() |> Map.delete("alg") |> JOSE.JWK.from_map()
+
+      labeled_rs256_jwk =
+        Key.generate(:rs256) |> Key.export() |> Map.put("alg", "RS256") |> JOSE.JWK.from_map()
+
+      labeled_ps256_jwk = Key.generate(:ps256) |> Key.jose_jwk()
+
+      assert %Key{alg: :es256} = Key.load!(%Key{jwk: unlabeled_ec_jwk, alg: nil})
+      assert %Key{alg: :es256} = Key.load!(%Key{jwk: labeled_ec_jwk, alg: nil})
+      assert %Key{alg: :rs256} = Key.load!(%Key{jwk: unlabeled_rsa_jwk, alg: nil})
+      assert %Key{alg: :rs256} = Key.load!(%Key{jwk: labeled_rs256_jwk, alg: nil})
+      assert %Key{alg: :ps256} = Key.load!(%Key{jwk: labeled_ps256_jwk, alg: nil})
+
+      assert {:ok, es256_proof} =
+               ReqDPoP.proof(
+                 key: %Key{jwk: unlabeled_ec_jwk, alg: nil},
+                 htm: :get,
+                 htu: "https://api.example.com/r"
+               )
+
+      assert JOSE.JWT.peek_protected(es256_proof).alg == {:jose_jws_alg_ecdsa, :ES256}
+
+      assert {:ok, ps256_proof} =
+               ReqDPoP.proof(
+                 key: %Key{jwk: labeled_ps256_jwk, alg: nil},
+                 htm: :get,
+                 htu: "https://api.example.com/r"
+               )
+
+      assert JOSE.JWT.peek_protected(ps256_proof).alg == {:jose_jws_alg_rsa_pss, :PS256}
+
+      assert {:ok, opt_in_ps256_proof} =
+               ReqDPoP.proof(
+                 key: %Key{jwk: unlabeled_rsa_jwk, alg: nil},
+                 alg: :ps256,
+                 htm: :get,
+                 htu: "https://api.example.com/r"
+               )
+
+      assert JOSE.JWT.peek_protected(opt_in_ps256_proof).alg == {:jose_jws_alg_rsa_pss, :PS256}
+
+      assert {:error, %ReqDPoP.Error{reason: {:alg_mismatch, :rs256, :ps256}}} =
+               ReqDPoP.proof(
+                 key: %Key{jwk: labeled_ps256_jwk, alg: nil},
+                 alg: :rs256,
+                 htm: :get,
+                 htu: "https://api.example.com/r"
+               )
+
+      assert {:error, %ReqDPoP.Error{reason: {:alg_mismatch, :ps256, :rs256}}} =
+               ReqDPoP.proof(
+                 key: %Key{jwk: labeled_rs256_jwk, alg: nil},
+                 alg: :ps256,
+                 htm: :get,
+                 htu: "https://api.example.com/r"
+               )
+
+      {:ok, log} = Agent.start_link(fn -> [] end)
+      adapter = adapter(log, fn _request, _attempt -> Req.Response.new(status: 200) end)
+
+      Req.new(adapter: adapter, retry: false)
+      |> ReqDPoP.attach(key: %Key{jwk: labeled_ps256_jwk, alg: nil})
+      |> Req.get!(url: "https://api.example.com/r")
+
+      [attached_request] = requests(log)
+      [attached_proof] = Req.Request.get_header(attached_request, "dpop")
+      assert JOSE.JWT.peek_protected(attached_proof).alg == {:jose_jws_alg_rsa_pss, :PS256}
+
+      ec_map = Key.generate(:es256) |> Key.export()
+      rsa_map = Key.generate(:rs256) |> Key.export()
+
+      for bad_map <- [
+            Map.put(ec_map, "alg", "PS256"),
+            Map.put(ec_map, "alg", "RS256"),
+            Map.put(rsa_map, "alg", "ES256"),
+            Map.put(rsa_map, "alg", "HS256"),
+            Map.put(rsa_map, "alg", "PS384")
+          ] do
+        bad_struct = %Key{jwk: JOSE.JWK.from_map(bad_map), alg: nil}
+        error = assert_raise ReqDPoP.Error, fn -> Key.load!(bad_struct) end
+        assert error.reason == :unsupported_key
+      end
+    end
+
+    test "runtime application spec includes :public_key for PS256 signing" do
+      assert :public_key in Application.spec(:req_dpop, :applications)
     end
 
     test "invalid key errors do not echo the rejected value" do

@@ -15,9 +15,28 @@ defmodule ReqDPoP.RFC9449Server do
           {:error, :use_dpop_nonce} ->
             notify(opts, {:challenge, :use_dpop_nonce})
 
+            challenge =
+              case Keyword.fetch(opts, :allowed_algs) do
+                {:ok, algs} ->
+                  ~s(DPoP algs="#{Enum.join(algs, " ")}", error="use_dpop_nonce")
+
+                :error ->
+                  ~s(DPoP error="use_dpop_nonce")
+              end
+
             %Req.Response{status: 401, body: "nonce required"}
             |> Req.Response.put_header("dpop-nonce", Keyword.fetch!(opts, :nonce))
-            |> Req.Response.put_header("www-authenticate", ~s(DPoP error="use_dpop_nonce"))
+            |> Req.Response.put_header("www-authenticate", challenge)
+
+          {:error, :invalid_alg} ->
+            notify(opts, {:rejected, :invalid_alg})
+            algs = opts |> Keyword.get(:allowed_algs, @allowed_algs) |> Enum.join(" ")
+
+            %Req.Response{status: 401, body: "invalid_alg"}
+            |> Req.Response.put_header(
+              "www-authenticate",
+              ~s(DPoP algs="#{algs}", error="invalid_dpop_proof")
+            )
 
           {:error, reason} ->
             notify(opts, {:rejected, reason})
@@ -31,9 +50,11 @@ defmodule ReqDPoP.RFC9449Server do
   end
 
   def verify_request(%Req.Request{} = request, opts) when is_list(opts) do
+    allowed_algs = Keyword.get(opts, :allowed_algs, @allowed_algs)
+
     with {:ok, proof} <- one_header(request, "dpop"),
          {:ok, protected} <- protected_header(proof),
-         :ok <- verify_protected_header(protected),
+         :ok <- verify_protected_header(protected, allowed_algs),
          {:ok, claims} <- verify_signature(proof, protected),
          :ok <- verify_htm(claims, request),
          :ok <- verify_htu(claims, request),
@@ -64,16 +85,12 @@ defmodule ReqDPoP.RFC9449Server do
   defp alg_name({:jose_jws_alg_rsa_pss, :PS256}), do: "PS256"
   defp alg_name(_alg), do: nil
 
-  defp verify_protected_header(%{"typ" => "dpop+jwt", "alg" => alg, "jwk" => jwk})
-       when alg in @allowed_algs and is_map(jwk) do
-    :ok
+  defp verify_protected_header(%{"typ" => "dpop+jwt", "alg" => alg, "jwk" => jwk}, allowed_algs)
+       when is_map(jwk) do
+    if alg in allowed_algs, do: :ok, else: {:error, :invalid_alg}
   end
 
-  defp verify_protected_header(%{"alg" => alg}) when alg not in @allowed_algs do
-    {:error, :invalid_alg}
-  end
-
-  defp verify_protected_header(_protected), do: {:error, :invalid_header}
+  defp verify_protected_header(_protected, _allowed_algs), do: {:error, :invalid_header}
 
   defp verify_signature(proof, %{"alg" => alg, "jwk" => jwk_map}) do
     jwk = JOSE.JWK.from_map(jwk_map)

@@ -11,10 +11,14 @@ defmodule ReqDPoP.Key do
   alias ReqDPoP.Error
 
   @type alg :: :es256 | :rs256 | :ps256
-  @type t :: %__MODULE__{jwk: JOSE.JWK.t(), alg: alg()}
+  @type t :: %__MODULE__{
+          jwk: JOSE.JWK.t(),
+          alg: alg() | nil,
+          alg_source: :declared | :explicit | :inferred | nil
+        }
 
   @derive {Inspect, only: [:alg]}
-  defstruct [:jwk, :alg]
+  defstruct [:jwk, :alg, :alg_source]
 
   # RFC 7518 sections 3.3 and 3.5: RSA signing keys MUST be at least 2048 bits.
   @min_rsa_bits 2048
@@ -23,12 +27,31 @@ defmodule ReqDPoP.Key do
   @doc """
   Generates a private signing key for `:es256`, `:ps256`, or `:rs256`.
 
-  `:ps256` is recommended for new RSA keys and generates a 3072-bit key.
+  Prefer `:es256` for general DPoP deployments. `:ps256` is recommended when
+  existing policy requires RSA and generates a 3072-bit key with `"alg": "PS256"`.
   `:rs256` continues to generate a 2048-bit key for compatibility.
+
+  Choose an algorithm advertised by the authorization server's
+  `dpop_signing_alg_values_supported` metadata and resource server
+  `WWW-Authenticate: DPoP algs="..."` challenges. All three algorithms are
+  classical (not post-quantum).
   """
   @spec generate(alg()) :: t()
-  def generate(:es256), do: %__MODULE__{jwk: JOSE.JWK.generate_key({:ec, "P-256"}), alg: :es256}
-  def generate(:rs256), do: %__MODULE__{jwk: JOSE.JWK.generate_key({:rsa, 2048}), alg: :rs256}
+  def generate(:es256) do
+    %__MODULE__{
+      jwk: JOSE.JWK.generate_key({:ec, "P-256"}),
+      alg: :es256,
+      alg_source: :inferred
+    }
+  end
+
+  def generate(:rs256) do
+    %__MODULE__{
+      jwk: JOSE.JWK.generate_key({:rsa, 2048}),
+      alg: :rs256,
+      alg_source: :inferred
+    }
+  end
 
   def generate(:ps256) do
     jwk =
@@ -36,7 +59,7 @@ defmodule ReqDPoP.Key do
       |> JOSE.JWK.generate_key()
       |> put_alg("PS256")
 
-    %__MODULE__{jwk: jwk, alg: :ps256}
+    %__MODULE__{jwk: jwk, alg: :ps256, alg_source: :declared}
   end
 
   def generate(alg) do
@@ -52,16 +75,39 @@ defmodule ReqDPoP.Key do
   `x`, `y`, and `d`, or an RSA key of at least 2048 bits with `n`, `e`, and
   `d`. A JWK that carries `use` or `key_ops` (RFC 7517 sections 4.2 and 4.3)
   must allow signing: `use` must be `"sig"`, and `key_ops` must be a list of
-  strings that contains `"sign"`. A JWK `alg` member must be compatible with
-  its key: `"ES256"` for P-256 EC and `"PS256"` or `"RS256"` for RSA.
-  Unlabeled RSA JWKs default to RS256 for compatibility; callers can select
-  PS256 with the `:alg` option. A key with no usage members is accepted.
-  Anything else raises `ReqDPoP.Error` with reason `:invalid_key` or
-  `:unsupported_key`. Error messages never include key material.
+  strings that contains `"sign"`.
+
+  A JWK `alg` member, when present, is enforced: `"ES256"` for P-256 EC and
+  `"PS256"` or `"RS256"` for RSA. Starting in 0.9.0, an RSA JWK declaring
+  `"alg": "PS256"` loads as `:ps256` and signs PS256 proofs, while mismatched
+  or unsupported declared `alg` values raise `ReqDPoP.Error` with reason
+  `:unsupported_key`. Unlabeled RSA JWKs default to `:rs256` for compatibility;
+  callers can select `:ps256` with the `:alg` option. Passing
+  `%ReqDPoP.Key{jwk: jwk, alg: nil}` infers the algorithm from the JWK while
+  still enforcing any declared JWK `alg`; 0.9.1 restores this direct-struct
+  behavior after 0.9.0 rejected it. The RS256 default retained by
+  `generate(:rs256)` or by loading an unlabeled RSA JWK remains selectable, so
+  callers can later request PS256. A nondefault algorithm in a hand-built
+  struct is instead an explicit selection: it must be compatible with the key
+  type and, when the JWK declares `alg`, agree with that declaration. A
+  conflicting caller `:alg` option cannot override it. A key with no usage
+  members is accepted. Anything else raises `ReqDPoP.Error` with reason
+  `:invalid_key`, `:unsupported_key`, or
+  `{:alg_mismatch, requested, key_alg}`. Error messages never include key
+  material.
   """
   @spec load!(t() | JOSE.JWK.t() | map()) :: t()
-  def load!(%__MODULE__{jwk: %JOSE.JWK{} = jwk, alg: alg}) do
-    jwk |> from_jwk!() |> select_alg!(alg)
+  def load!(%__MODULE__{jwk: %JOSE.JWK{} = jwk, alg: nil}), do: from_jwk!(jwk)
+
+  def load!(%__MODULE__{jwk: %JOSE.JWK{} = jwk, alg: alg} = key) do
+    loaded = from_jwk!(jwk)
+    selected = select_alg!(loaded, alg)
+
+    %{
+      selected
+      | alg_source:
+          loaded_alg_source(loaded.alg_source, Map.get(key, :alg_source), loaded.alg, alg)
+    }
   end
 
   def load!(%JOSE.JWK{} = jwk), do: from_jwk!(jwk)
@@ -85,6 +131,12 @@ defmodule ReqDPoP.Key do
 
   @doc """
   Exports the private JWK as a map.
+
+  This preserves members already carried by the JWK; it does not synthesize an
+  `"alg"` member from the surrounding `%ReqDPoP.Key{}`. A PS256 selection held
+  only in a hand-built struct is therefore not durable across export/load. For
+  durable PS256 persistence, store a JWK whose own `"alg"` is `"PS256"` (as
+  `generate(:ps256)` does).
   """
   @spec export(t()) :: map()
   def export(%__MODULE__{jwk: jwk}) do
@@ -159,7 +211,8 @@ defmodule ReqDPoP.Key do
   def select_alg!(%__MODULE__{} = key, alg) do
     map = jose_call!(fn -> key.jwk |> JOSE.JWK.to_map() |> elem(1) end)
 
-    if compatible_alg?(map, alg) and declared_alg_allows?(map, alg) do
+    if compatible_alg?(map, alg) and declared_alg_allows?(map, alg) and
+         selected_alg_allows?(key, alg) do
       %{key | alg: alg}
     else
       raise Error,
@@ -172,13 +225,13 @@ defmodule ReqDPoP.Key do
 
   defp from_jwk!(%JOSE.JWK{} = jwk) do
     map = jose_call!(fn -> jwk |> JOSE.JWK.to_map() |> elem(1) end)
-    alg = validate!(map)
+    {alg, alg_source} = validate!(map)
     validate_usage!(map)
     # The proof header is built from this map on every request; fail here,
     # with a clean error, rather than inside JOSE with key material in the
     # stack trace.
     _thumbprint_map = jose_call!(fn -> JOSE.JWK.to_thumbprint_map(jwk) end)
-    %__MODULE__{jwk: jwk, alg: alg}
+    %__MODULE__{jwk: jwk, alg: alg, alg_source: alg_source}
   end
 
   defp validate!(%{"kty" => "EC", "crv" => "P-256"} = map) do
@@ -215,10 +268,10 @@ defmodule ReqDPoP.Key do
 
   defp infer_alg!(map, default) do
     case {default, Map.fetch(map, "alg")} do
-      {alg, :error} -> alg
-      {:es256, {:ok, "ES256"}} -> :es256
-      {:rs256, {:ok, "RS256"}} -> :rs256
-      {:rs256, {:ok, "PS256"}} -> :ps256
+      {alg, :error} -> {alg, :inferred}
+      {:es256, {:ok, "ES256"}} -> {:es256, :declared}
+      {:rs256, {:ok, "RS256"}} -> {:rs256, :declared}
+      {:rs256, {:ok, "PS256"}} -> {:ps256, :declared}
       _other -> unsupported_jwk_alg!()
     end
   end
@@ -239,6 +292,22 @@ defmodule ReqDPoP.Key do
       {:ok, declared_alg} -> declared_alg == alg_name(alg)
     end
   end
+
+  defp selected_alg_allows?(%__MODULE__{alg_source: source, alg: key_alg}, alg)
+       when source in [:declared, :explicit],
+       do: alg == key_alg
+
+  defp selected_alg_allows?(_key, _alg), do: true
+
+  defp loaded_alg_source(:declared, _struct_source, _inferred_alg, _selected_alg),
+    do: :declared
+
+  defp loaded_alg_source(_jwk_source, source, _inferred_alg, _selected_alg)
+       when source in [:declared, :explicit, :inferred],
+       do: source
+
+  defp loaded_alg_source(_jwk_source, _struct_source, alg, alg), do: :inferred
+  defp loaded_alg_source(_jwk_source, _struct_source, _inferred_alg, _selected_alg), do: :explicit
 
   defp put_alg(%JOSE.JWK{} = jwk, alg), do: %{jwk | fields: Map.put(jwk.fields, "alg", alg)}
 

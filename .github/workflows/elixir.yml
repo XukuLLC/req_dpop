@@ -46,7 +46,12 @@ jobs:
           python-version: "3.11"
 
       - name: Install Python verifier dependency
-        run: python -m pip install --upgrade pip "auth0-api-python==1.0.0b10"
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install \
+            "auth0-api-python==1.0.0b10" \
+            "authlib==1.9.11" \
+            "cryptography==51.0.1"
 
       - name: Restore dependencies cache
         uses: actions/cache@v4
@@ -58,7 +63,7 @@ jobs:
           restore-keys: ${{ runner.os }}-otp${{ matrix.otp }}-mix-${{ matrix.req }}-
 
       - name: Install dependencies
-        run: mix deps.get
+        run: mix deps.get --check-locked
 
       - name: Pin Req 0.6
         if: matrix.req == '0.6'
@@ -79,7 +84,7 @@ jobs:
         run: mix test
 
       - name: Build docs
-        run: mix docs
+        run: MIX_ENV=dev mix docs --warnings-as-errors
 
       - name: Build package
-        run: mix hex.build
+        run: MIX_ENV=dev mix hex.build
