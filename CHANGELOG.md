@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+Changed:
+
+- Update deployment guidance to prefer PS256 with a newly generated RSA-3072
+  key when both DPoP peers advertise it, while retaining ES256 for
+  interoperability and identifying PS256 as a classical interim bridge rather
+  than post-quantum protection.
+
 ## [0.9.1] - 2026-12-05
 
 Fixes:

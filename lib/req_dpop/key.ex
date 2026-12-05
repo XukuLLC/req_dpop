@@ -27,14 +27,17 @@ defmodule ReqDPoP.Key do
   @doc """
   Generates a private signing key for `:es256`, `:ps256`, or `:rs256`.
 
-  Prefer `:es256` for general DPoP deployments. `:ps256` is recommended when
-  existing policy requires RSA and generates a 3072-bit key with `"alg": "PS256"`.
-  `:rs256` continues to generate a 2048-bit key for compatibility.
+  When the authorization and resource servers advertise PS256, `:ps256` is
+  the preferred interim classical hardening step and generates a 3072-bit key
+  with `"alg": "PS256"`. Keep `:es256` when peer support or an existing
+  registration requires it. `:rs256` continues to generate a 2048-bit key for
+  compatibility. None of these algorithms is post-quantum.
 
   Choose an algorithm advertised by the authorization server's
   `dpop_signing_alg_values_supported` metadata and resource server
   `WWW-Authenticate: DPoP algs="..."` challenges. All three algorithms are
-  classical (not post-quantum).
+  classical (not post-quantum); do not select PS256 without negotiating
+  support.
   """
   @spec generate(alg()) :: t()
   def generate(:es256) do
