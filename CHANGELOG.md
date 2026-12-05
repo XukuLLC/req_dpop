@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.9.1
+## [0.9.1] - 2026-12-05
 
 Fixes:
 
@@ -28,7 +28,7 @@ Changed:
 - Pin the Python Auth0, Authlib, and cryptography verifier versions used by CI,
   including the independent PS256 verification path.
 
-## v0.9.0
+## [0.9.0] - 2026-12-03
 
 Added:
 
@@ -46,7 +46,7 @@ Security:
   P-256 keys accept only ES256; RSA keys accept PS256 or RS256; and a caller
   cannot override a declared algorithm with another one.
 
-## v0.8.0
+## [0.8.0] - 2026-11-15
 
 Breaking:
 
@@ -61,7 +61,7 @@ Breaking:
   marked `"key_ops": ["sign"]`, which a verifier that checks the member
   refuses.
 
-## v0.7.1
+## [0.7.1] - 2026-11-14
 
 Fixes:
 
@@ -72,7 +72,7 @@ Fixes:
   raising while `Req.get!/2` continues to raise; `ReqDPoP.Error` raised in the
   response step (for example on an invalid nonce retry) still raises.
 
-## v0.7.0
+## [0.7.0] - 2026-11-11
 
 Added:
 
@@ -90,7 +90,7 @@ Added:
   first hop, nonce retries included. A redirect hop to another origin signs
   its own URL.
 
-## v0.6.2
+## [0.6.2] - 2026-11-09
 
 Fixes:
 
@@ -102,7 +102,7 @@ Fixes:
   other `htu` it cannot sign, and `proof/1` returns
   `{:error, %ReqDPoP.Error{reason: {:invalid_option, :htu}}}`.
 
-## v0.6.1
+## [0.6.1] - 2026-10-27
 
 Security:
 
@@ -111,7 +111,7 @@ Security:
   configures, so none of those advisories reaches its own code; the floor
   keeps an application that uses it from resolving an affected JOSE release.
 
-## v0.6.0
+## [0.6.0] - 2026-10-24
 
 Security:
 
@@ -188,23 +188,23 @@ Fixes:
 - CI pins `auth0-api-python`, fails instead of skipping when the Python
   verifier is missing, and runs the suite against Req 0.6 as well as the lock.
 
-## v0.5.3
+## [0.5.3] - 2026-07-17
 
 - Raise the JOSE dependency floor to 1.11.12. This keeps the earlier security,
   package-metadata, and Erlang/OTP 28 EC key fixes while also correctly
   encoding Elixir `nil` as JSON `null` with Erlang/OTP's built-in JSON module.
 
-## v0.5.2
+## [0.5.2] - 2026-07-16
 
 - Raise the Req dependency floor to 0.6.1, the first release patched for
   EEF-CVE-2026-49755 decompression-bomb denial of service.
 
-## v0.5.1
+## [0.5.1] - 2026-05-31
 
 - Correct the README installation snippet now that the package is published on
   Hex.
 
-## v0.5.0
+## [0.5.0] - 2026-05-31
 
 - Initial Req plugin for RFC 9449 DPoP proof generation.
 - Adds DPoP proof and optional `Authorization: DPoP ...` headers.
