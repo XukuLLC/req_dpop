@@ -16,7 +16,7 @@ when configured, attaches a DPoP-bound access token.
 ```elixir
 def deps do
   [
-    {:req_dpop, "~> 0.9"}
+    {:req_dpop, "~> 0.10"}
   ]
 end
 ```
