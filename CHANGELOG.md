@@ -1,5 +1,101 @@
 # Changelog
 
+## [0.11.0] - 2026-12-10
+
+### Behavior change
+
+- Requires Req 0.7.0 or later (was 0.6.1). Before 0.7.0, Req kept the request
+  body when a 301, 302 or 303 redirect changed POST to GET, so a token-endpoint
+  form (refresh token, client secret) could reach a cross-origin redirect
+  target; 0.7.0 clears the body and strips userinfo from redirect targets.
+  Upgrade Req before upgrading req_dpop.
+- Refuse `https` to `http` redirects and cross-origin `307`/`308` redirects
+  with a request body for DPoP-signed requests in a response step running
+  before Req's `redirect` step. Before: when Req followed redirects for a
+  signed request, an `https` to `http` redirect or a `307`/`308` redirect
+  (RFC 9110 sections 15.4.8 and 15.4.9) to a different origin (scheme, host,
+  or port) stripped the `Authorization` and `DPoP` headers on untrusted hops
+  but still sent the follow-up request and replayed the original request body
+  (such as a token-endpoint form carrying a refresh token or client secret) to
+  the redirect target. After: for any request carrying a `DPoP` header while
+  Req redirect following is enabled, a redirect from `https` to `http` halts
+  with `%ReqDPoP.Error{reason: :insecure_redirect}` (returned as `{:error,
+  error}` from non-bang calls and raised from bang calls), even when
+  `redirect_trusted: true` or `allow_cross_origin_redirect_with_body: true` is
+  set; a `307` or `308` redirect to a different origin of a request that has a
+  body halts with `%ReqDPoP.Error{reason: :cross_origin_redirect_with_body}`
+  unless `allow_cross_origin_redirect_with_body: true` is passed to
+  `ReqDPoP.attach/2` (replaying the body without `Authorization` or `DPoP`
+  headers) or Req's `redirect_trusted: true` is set (replaying the body with
+  fresh credentials and proof over `https`). Same-origin redirects,
+  cross-origin `302`/`303` redirects where Req switches to `GET` without a
+  body, bodyless cross-origin `307`/`308` redirects, and requests with
+  `redirect: false` keep their existing behavior.
+- Validate private/public key consistency in `ReqDPoP.Key.load!/1` (and
+  therefore `ReqDPoP.attach/2`, `ReqDPoP.proof/1`, and `ReqDPoP.proof!/1`).
+  Before: an EC private JWK whose `d` was outside `1 <= d < n` (such as `0`,
+  the curve order `n`, or `2^256 - 1`) or did not match its `x`/`y`
+  coordinates loaded and produced signatures that failed verification against
+  the proof `jwk` header, and an RSA private JWK whose `d` did not match
+  `n`/`e` or whose CRT members failed signing loaded without error (either
+  producing unverifiable proofs or failing later at signing time). After:
+  `ReqDPoP.Key.load!/1` checks that EC private scalars satisfy `1 <= d < n`
+  for the curve (FIPS 186-4 / SEC 1) and derive the JWK's `(x, y)` public
+  point, and runs a sign-then-verify self-check for RSA keys against their
+  public `n` and `e` members using the selected algorithm (RFC 8017 /
+  RFC 7518), covering both the full key and the private exponent `d`.
+  Inconsistent keys raise `%ReqDPoP.Error{reason: :inconsistent_key}` (or
+  return `{:error, %ReqDPoP.Error{reason: :inconsistent_key}}` from
+  `ReqDPoP.proof/1`) with a static message that omits key material. Structs
+  returned by `ReqDPoP.Key.load!/1` and `ReqDPoP.Key.generate/1` record the
+  checked RFC 7638 public-key thumbprint (`checked_thumbprint`) and a SHA-256
+  digest of the key material (`checked_key_digest`) so repeated loads and
+  proof calls with an already-checked struct skip the consistency check while
+  both match the current `jwk`; hand-built structs without those fields, raw
+  JWK maps, `JOSE.JWK` values, and structs whose `jwk` was replaced are still
+  checked. Neither field appears in `inspect/1`, key exports, or the proof
+  `jwk` header.
+- Wrap `:crypto.sign` and `:public_key.sign` failures during proof signing as
+  `ReqDPoP.Error` with reason `:signing_failed` and a static message that
+  omits key material and the underlying exception term. Before: signing with
+  a key that loaded cleanly but fails inside `:crypto.sign` (such as an RSA
+  private JWK with corrupt CRT members `p` = 0 or `q` = 0, or an even
+  modulus `n`) raised a bare `ErlangError` from `ReqDPoP.proof/1`,
+  `ReqDPoP.proof!/1`, and non-bang `Req` requests such as `Req.get/2`. After:
+  `ReqDPoP.proof/1` and non-bang `Req` requests return
+  `{:error, %ReqDPoP.Error{reason: :signing_failed}}`, and `ReqDPoP.proof!/1`
+  and bang `Req` requests raise `%ReqDPoP.Error{reason: :signing_failed}`.
+
+### Documentation
+
+- Clarify the 0.9.0 release notes for JWK `alg` enforcement (RFC 7517 section
+  4.4), which 0.9.0 listed only under `Security` rather than as a behavior
+  change. Before (0.8.0): `ReqDPoP.Key.load!/1` ignored the JWK `alg` member;
+  an RSA JWK labelled `"alg": "PS256"` loaded as `:rs256` and signed RS256
+  proofs (as did `"alg": "PS384"`), and JWKs labelled with an algorithm the
+  library does not produce for that key (`RS384`, `RS512`, or `PS512` on RSA;
+  anything other than `ES256` on P-256) loaded and signed with the key type's
+  default (`RS256` or `ES256`). After (0.9.0 and later): `ReqDPoP.Key.load!/1`
+  enforces the JWK `alg` member, so an RSA JWK labelled `"alg": "PS256"` signs
+  PS256 proofs (and from 0.10.0, `"alg": "PS384"` signs PS384 proofs rather
+  than failing with `:unsupported_key` as in 0.9.0), while JWKs labelled with
+  an unsupported or mismatched algorithm for that key (`RS384`, `RS512`, or
+  `PS512` on RSA; anything other than `ES256` on P-256; anything other than
+  `ES384` on P-384) are refused by `ReqDPoP.Key.load!/1`, `ReqDPoP.attach/2`,
+  and `ReqDPoP.proof/1` with `ReqDPoP.Error` reason `:unsupported_key`. Before
+  upgrading from 0.8.0, operators with stored JWKs that carry an `alg` member
+  should verify that each server's `dpop_signing_alg_values_supported`
+  metadata (RFC 9449 section 5.1) includes the algorithm named in the stored
+  JWK and that no stored JWK names an unsupported algorithm for its key type.
+
+### Security
+
+- Raise the documented Erlang/OTP runtime floor in `SECURITY.md` and the
+  release workflow pins to OTP 27.3.4.21, 28.5.0.10, and 29.2 or later for the
+  December 2026 security fixes (CVE-2026-129343, CVE-2026-130425,
+  CVE-2026-123639, CVE-2026-128875, and CVE-2026-133565). No library code
+  changed.
+
 ## [0.10.0] - 2026-12-05
 
 Added:

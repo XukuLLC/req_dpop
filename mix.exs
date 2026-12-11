@@ -2,7 +2,7 @@ defmodule ReqDPoP.MixProject do
   @moduledoc false
   use Mix.Project
 
-  @version "0.10.0"
+  @version "0.11.0"
   @url "https://github.com/XukuLLC/req_dpop"
   @maintainers ["Neil Berkman"]
 
@@ -42,7 +42,7 @@ defmodule ReqDPoP.MixProject do
 
   defp deps do
     [
-      {:req, ">= 0.6.1 and < 1.0.0"},
+      {:req, ">= 0.7.0 and < 1.0.0"},
       {:jose, "~> 1.11.13"},
 
       # Req's HTTP client. Not used directly; the floor keeps consumers off
@@ -65,7 +65,7 @@ defmodule ReqDPoP.MixProject do
     if System.get_env("ATTESTO_PATH") in ["1", "true"] do
       {:attesto, path: "../attesto", override: true, only: :test, runtime: false}
     else
-      {:attesto, "~> 2.25", only: :test, runtime: false}
+      {:attesto, "~> 2.39", only: :test, runtime: false}
     end
   end
 
