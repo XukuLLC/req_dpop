@@ -14,15 +14,22 @@ defmodule ReqDPoP.Key do
   @type t :: %__MODULE__{
           jwk: JOSE.JWK.t(),
           alg: alg() | nil,
-          alg_source: :declared | :explicit | :inferred | nil
+          alg_source: :declared | :explicit | :inferred | nil,
+          checked_thumbprint: binary() | nil,
+          checked_key_digest: binary() | nil
         }
 
   @derive {Inspect, only: [:alg]}
-  defstruct [:jwk, :alg, :alg_source]
+  defstruct [:jwk, :alg, :alg_source, :checked_thumbprint, :checked_key_digest]
 
   # RFC 7518 sections 3.3 and 3.5: RSA signing keys MUST be at least 2048 bits.
   @min_rsa_bits 2048
   @ps_rsa_bits 3072
+
+  # Curve orders from FIPS 186-4 / SEC 2 for NIST P-256 and P-384.
+  @p256_order 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+  @p384_order 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC7634D81F4372DDF581A0DB248B0A77AECEC196ACCC52973
+  @rsa_self_check_message "req_dpop:key_self_check"
 
   @doc """
   Generates a private signing key for `:es256`, `:es384`, `:ps256`, `:ps384`,
@@ -44,45 +51,35 @@ defmodule ReqDPoP.Key do
   """
   @spec generate(alg()) :: t()
   def generate(:es256) do
-    %__MODULE__{
-      jwk: JOSE.JWK.generate_key({:ec, "P-256"}),
-      alg: :es256,
-      alg_source: :inferred
-    }
+    {:ec, "P-256"}
+    |> JOSE.JWK.generate_key()
+    |> from_jwk!(nil)
   end
 
   def generate(:es384) do
-    %__MODULE__{
-      jwk: JOSE.JWK.generate_key({:ec, "P-384"}),
-      alg: :es384,
-      alg_source: :inferred
-    }
+    {:ec, "P-384"}
+    |> JOSE.JWK.generate_key()
+    |> from_jwk!(nil)
   end
 
   def generate(:rs256) do
-    %__MODULE__{
-      jwk: JOSE.JWK.generate_key({:rsa, 2048}),
-      alg: :rs256,
-      alg_source: :inferred
-    }
+    {:rsa, 2048}
+    |> JOSE.JWK.generate_key()
+    |> from_jwk!(nil)
   end
 
   def generate(:ps256) do
-    jwk =
-      {:rsa, @ps_rsa_bits}
-      |> JOSE.JWK.generate_key()
-      |> put_alg("PS256")
-
-    %__MODULE__{jwk: jwk, alg: :ps256, alg_source: :declared}
+    {:rsa, @ps_rsa_bits}
+    |> JOSE.JWK.generate_key()
+    |> put_alg("PS256")
+    |> from_jwk!(nil)
   end
 
   def generate(:ps384) do
-    jwk =
-      {:rsa, @ps_rsa_bits}
-      |> JOSE.JWK.generate_key()
-      |> put_alg("PS384")
-
-    %__MODULE__{jwk: jwk, alg: :ps384, alg_source: :declared}
+    {:rsa, @ps_rsa_bits}
+    |> JOSE.JWK.generate_key()
+    |> put_alg("PS384")
+    |> from_jwk!(nil)
   end
 
   def generate(alg) do
@@ -116,30 +113,47 @@ defmodule ReqDPoP.Key do
   hand-built struct is instead an explicit selection: it must be compatible
   with the key type and, when the JWK declares `alg`, agree with that
   declaration. A conflicting caller `:alg` option cannot override it. A key
-  with no usage members is accepted. Anything else raises `ReqDPoP.Error` with
-  reason `:invalid_key`, `:unsupported_key`, or
+  with no usage members is accepted. For EC keys, `d` must satisfy
+  `1 <= d < n` for the curve and derive the public point `(x, y)`. For RSA
+  keys, a sign-then-verify self-check with the selected algorithm against the
+  public `n` and `e` members must succeed for both the full key and the
+  private exponent `d`. Structs returned by `generate/1` and `load!/1` record
+  the RFC 7638 public-key thumbprint (`checked_thumbprint`) and a SHA-256
+  digest of the key material (`checked_key_digest`) after this check passes;
+  passing such a struct back to `load!/1` (including via repeated
+  `ReqDPoP.proof/1` calls) skips the consistency check while both match the
+  current `jwk`. Hand-built structs without those fields, raw JWK maps,
+  `JOSE.JWK` values, and structs whose `jwk` was replaced always run the
+  consistency check. Anything else raises `ReqDPoP.Error` with reason
+  `:invalid_key`, `:unsupported_key`, `:inconsistent_key`, or
   `{:alg_mismatch, requested, key_alg}`. Error messages never include key
   material.
   """
   @spec load!(t() | JOSE.JWK.t() | map()) :: t()
-  def load!(%__MODULE__{jwk: %JOSE.JWK{} = jwk, alg: nil}), do: from_jwk!(jwk)
+  def load!(%__MODULE__{jwk: %JOSE.JWK{} = jwk, alg: nil} = key), do: from_jwk!(jwk, key)
 
   def load!(%__MODULE__{jwk: %JOSE.JWK{} = jwk, alg: alg} = key) do
-    loaded = from_jwk!(jwk)
-    selected = select_alg!(loaded, alg)
+    {loaded, map, thumbprint, digest} = parse_jwk!(jwk)
+    selected = do_select_alg!(loaded, map, alg)
+
+    unless already_checked?(key, thumbprint, digest) do
+      validate_consistency!(jwk, map, selected.alg)
+    end
 
     %{
       selected
       | alg_source:
-          loaded_alg_source(loaded.alg_source, Map.get(key, :alg_source), loaded.alg, alg)
+          loaded_alg_source(loaded.alg_source, Map.get(key, :alg_source), loaded.alg, alg),
+        checked_thumbprint: thumbprint,
+        checked_key_digest: digest
     }
   end
 
-  def load!(%JOSE.JWK{} = jwk), do: from_jwk!(jwk)
+  def load!(%JOSE.JWK{} = jwk), do: from_jwk!(jwk, nil)
 
   def load!(map) when is_map(map) do
     case from_map(map) do
-      {:ok, jwk} -> from_jwk!(jwk)
+      {:ok, jwk} -> from_jwk!(jwk, nil)
       :error -> raise Error, reason: :invalid_key, message: "expected a valid JWK map"
     end
   end
@@ -237,7 +251,10 @@ defmodule ReqDPoP.Key do
   @spec select_alg!(t(), term()) :: t()
   def select_alg!(%__MODULE__{} = key, alg) do
     map = jose_call!(fn -> key.jwk |> JOSE.JWK.to_map() |> elem(1) end)
+    do_select_alg!(key, map, alg)
+  end
 
+  defp do_select_alg!(%__MODULE__{} = key, map, alg) do
     if compatible_alg?(map, alg) and declared_alg_allows?(map, alg) and
          selected_alg_allows?(key, alg) do
       %{key | alg: alg}
@@ -250,15 +267,117 @@ defmodule ReqDPoP.Key do
     end
   end
 
-  defp from_jwk!(%JOSE.JWK{} = jwk) do
+  defp from_jwk!(%JOSE.JWK{} = jwk, existing) do
+    {loaded, map, thumbprint, digest} = parse_jwk!(jwk)
+
+    unless already_checked?(existing, thumbprint, digest) do
+      validate_consistency!(jwk, map, loaded.alg)
+    end
+
+    %{loaded | checked_thumbprint: thumbprint, checked_key_digest: digest}
+  end
+
+  defp parse_jwk!(%JOSE.JWK{} = jwk) do
     map = jose_call!(fn -> jwk |> JOSE.JWK.to_map() |> elem(1) end)
     {alg, alg_source} = validate!(map)
     validate_usage!(map)
-    # The proof header is built from this map on every request; fail here,
-    # with a clean error, rather than inside JOSE with key material in the
-    # stack trace.
-    _thumbprint_map = jose_call!(fn -> JOSE.JWK.to_thumbprint_map(jwk) end)
-    %__MODULE__{jwk: jwk, alg: alg, alg_source: alg_source}
+    # The proof header is built from the thumbprint map on every request;
+    # compute the RFC 7638 thumbprint here so malformed keys fail cleanly
+    # rather than inside JOSE with key material in the stack trace.
+    thumbprint = jose_thumbprint!(jwk)
+    digest = key_digest(jwk)
+    {%__MODULE__{jwk: jwk, alg: alg, alg_source: alg_source}, map, thumbprint, digest}
+  end
+
+  defp already_checked?(
+         %__MODULE__{checked_thumbprint: thumbprint, checked_key_digest: digest},
+         thumbprint,
+         digest
+       )
+       when is_binary(thumbprint) and is_binary(digest),
+       do: true
+
+  defp already_checked?(_key, _thumbprint, _digest), do: false
+
+  defp key_digest(%JOSE.JWK{kty: kty}) do
+    :crypto.hash(:sha256, :erlang.term_to_binary(kty, [:deterministic]))
+  end
+
+  defp validate_consistency!(_jwk, %{"kty" => "EC", "crv" => "P-256"} = map, _alg) do
+    validate_ec_consistency!(map, :secp256r1, @p256_order)
+  end
+
+  defp validate_consistency!(_jwk, %{"kty" => "EC", "crv" => "P-384"} = map, _alg) do
+    validate_ec_consistency!(map, :secp384r1, @p384_order)
+  end
+
+  defp validate_consistency!(jwk, %{"kty" => "RSA"}, alg) do
+    validate_rsa_consistency!(jwk, alg)
+  end
+
+  # SEC 1 / FIPS 186-4: the private scalar d is an integer in [1, n - 1]
+  # whose derived public point d * G equals the JWK's (x, y) coordinates.
+  defp validate_ec_consistency!(map, curve, order) do
+    x_bytes = Base.url_decode64!(map["x"], padding: false)
+    y_bytes = Base.url_decode64!(map["y"], padding: false)
+    d_bytes = Base.url_decode64!(map["d"], padding: false)
+    d_int = :binary.decode_unsigned(d_bytes)
+
+    valid? =
+      d_int >= 1 and d_int < order and
+        case safe(fn -> :crypto.generate_key(:ecdh, curve, d_bytes) end) do
+          {:ok, {public_point, _private}} ->
+            public_point == <<4, x_bytes::binary, y_bytes::binary>>
+
+          :error ->
+            false
+        end
+
+    unless valid? do
+      inconsistent_key!("EC private key does not match its public coordinates")
+    end
+  end
+
+  # RFC 8017 / RFC 7518: verify both the full private key (including any CRT
+  # parameters) and the private exponent d directly against the public n and e
+  # members, because CRT signing alone can succeed when d is mismatched.
+  defp validate_rsa_consistency!(jwk, alg) do
+    {digest, sign_opts} = rsa_sign_params(alg)
+
+    valid? = match?({:ok, true}, safe(fn -> rsa_self_check(jwk, digest, sign_opts) end))
+
+    unless valid? do
+      inconsistent_key!("RSA private key does not match its public members")
+    end
+  end
+
+  # Verify both the full private key (including CRT parameters) and the bare
+  # private exponent against the public members: CRT signing alone can succeed
+  # when d is mismatched.
+  defp rsa_self_check(jwk, digest, sign_opts) do
+    private_key = jwk |> JOSE.JWK.to_key() |> elem(1)
+    public_key = jwk |> JOSE.JWK.to_public() |> JOSE.JWK.to_key() |> elem(1)
+    {:RSAPrivateKey, _version, n, e, d, _p, _q, _dp, _dq, _qi, _other} = private_key
+
+    crt_sig = :public_key.sign(@rsa_self_check_message, digest, private_key, sign_opts)
+    d_sig = fn -> :crypto.sign(:rsa, digest, @rsa_self_check_message, [e, n, d], sign_opts) end
+
+    :public_key.verify(@rsa_self_check_message, digest, crt_sig, public_key, sign_opts) and
+      :public_key.verify(@rsa_self_check_message, digest, d_sig.(), public_key, sign_opts)
+  end
+
+  defp rsa_sign_params(:rs256), do: {:sha256, []}
+
+  defp rsa_sign_params(:ps256) do
+    {:sha256, [rsa_padding: :rsa_pkcs1_pss_padding, rsa_pss_saltlen: 32, rsa_mgf1_md: :sha256]}
+  end
+
+  defp rsa_sign_params(:ps384) do
+    {:sha384, [rsa_padding: :rsa_pkcs1_pss_padding, rsa_pss_saltlen: 48, rsa_mgf1_md: :sha384]}
+  end
+
+  defp inconsistent_key!(message) do
+    raise Error, reason: :inconsistent_key, message: message
   end
 
   defp validate!(%{"kty" => "EC", "crv" => "P-256"} = map) do

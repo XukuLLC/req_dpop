@@ -16,7 +16,7 @@ when configured, attaches a DPoP-bound access token.
 ```elixir
 def deps do
   [
-    {:req_dpop, "~> 0.10"}
+    {:req_dpop, "~> 0.11"}
   ]
 end
 ```
@@ -102,8 +102,26 @@ fresh `jti`, including hops made by Req's `retry` and `redirect` steps.
 
 On an untrusted cross-origin redirect, Req removes the `Authorization` header.
 ReqDPoP then removes the `DPoP` header as well, in proof-only mode too, so the
-redirect target receives neither the token nor a proof. Set Req's
-`redirect_trusted: true` to send both to the new origin.
+redirect target receives neither the token nor a proof.
+
+For a request the plugin signs, its response step also guards against unsafe
+redirects before Req follows them:
+
+- Any redirect from `https` to `http` is refused with
+  `%ReqDPoP.Error{reason: :insecure_redirect}`, even when
+  `redirect_trusted: true` or `allow_cross_origin_redirect_with_body: true` is
+  set.
+- A `307` or `308` redirect (RFC 9110 sections 15.4.8 and 15.4.9) to a
+  different origin (scheme, host, or port) of a request that carries a body—for
+  example a token-endpoint `POST` carrying a refresh token or client secret—is
+  refused with `%ReqDPoP.Error{reason: :cross_origin_redirect_with_body}`.
+  Same-origin `307`/`308` redirects and cross-origin `301`/`302`/`303`
+  redirects where Req switches `POST` to `GET` without a body continue to work.
+  Pass `allow_cross_origin_redirect_with_body: true` to `ReqDPoP.attach/2` to
+  replay the body across origins without `Authorization` or `DPoP` headers, or
+  set Req's `redirect_trusted: true` to send both the body and fresh
+  credentials/proof to the new `https` origin. For token-endpoint requests
+  where redirects should never be followed, pass `redirect: false` to Req.
 
 ## Key Persistence
 

@@ -32,16 +32,21 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Elixir
-        uses: erlef/setup-beam@v1
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           elixir-version: ${{ matrix.elixir }}
           otp-version: ${{ matrix.otp }}
 
+      - name: Report crypto runtime
+        run: |
+          openssl version -a | head -3 || true
+          erl -noshell -eval '_ = application:load(crypto), {ok, Vsn} = application:get_key(crypto, vsn), io:format("OTP ~s, crypto ~s, ~p~n", [erlang:system_info(otp_release), Vsn, crypto:info_lib()]), halt().'
+
       - name: Set up Python verifier stack
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.11"
 
@@ -54,7 +59,7 @@ jobs:
             "cryptography==51.0.1"
 
       - name: Restore dependencies cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             deps

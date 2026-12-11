@@ -558,26 +558,302 @@ defmodule ReqDPoPHardeningTest do
       assert claims(first)["jti"] != claims(second)["jti"]
     end
 
-    test "proof-only requests send no proof to an untrusted cross-origin redirect" do
-      {:ok, log} = Agent.start_link(fn -> [] end)
+    test "proof-only requests send no proof to an untrusted cross-origin 302 or 303 redirect" do
+      for status <- [302, 303] do
+        {:ok, log} = Agent.start_link(fn -> [] end)
 
-      adapter =
-        adapter(log, fn
-          %{url: %{host: "as.example"}}, _attempt ->
-            Req.Response.new(status: 307, headers: %{"location" => ["https://as2.example/token"]})
+        adapter =
+          adapter(log, fn
+            %{url: %{host: "as.example"}}, _attempt ->
+              Req.Response.new(
+                status: status,
+                headers: %{"location" => ["https://as2.example/token"]}
+              )
+
+            _request, _attempt ->
+              Req.Response.new(status: 200, body: "ok")
+          end)
+
+        response =
+          Req.new(adapter: adapter, retry: false, redirect_log_level: false)
+          |> ReqDPoP.attach(key: Key.generate(:es256))
+          |> Req.post!(
+            url: "https://as.example/token",
+            form: [grant_type: "refresh_token", refresh_token: "rt-secret"]
+          )
+
+        assert response.status == 200
+        [first, second] = requests(log)
+        assert Req.Request.get_header(first, "dpop") != []
+        assert second.url.host == "as2.example"
+        assert second.method == :get
+        assert second.body == nil
+        assert Req.Request.get_header(second, "dpop") == []
+      end
+    end
+
+    test "allows same-origin 307 and 308 redirects with a request body and re-signs" do
+      for status <- [307, 308],
+          location <- [
+            "https://as.example/token2",
+            "https://as.example:443/token2",
+            "/token2",
+            "//as.example/token2"
+          ] do
+        {:ok, log} = Agent.start_link(fn -> [] end)
+
+        adapter =
+          adapter(log, fn
+            %{url: %{path: "/token"}}, _attempt ->
+              Req.Response.new(status: status, headers: %{"location" => [location]})
+
+            _request, _attempt ->
+              Req.Response.new(status: 200, body: "ok")
+          end)
+
+        response =
+          Req.new(adapter: adapter, retry: false, redirect_log_level: false)
+          |> ReqDPoP.attach(key: Key.generate(:es256))
+          |> Req.post!(
+            url: "https://as.example/token",
+            form: [grant_type: "refresh_token", refresh_token: "rt-secret"]
+          )
+
+        assert response.status == 200
+        [first, second] = requests(log)
+        assert second.method == :post
+        assert second.body =~ "refresh_token=rt-secret"
+        assert claims(second)["htu"] == "https://as.example/token2"
+        assert claims(second)["htm"] == "POST"
+        assert claims(first)["jti"] != claims(second)["jti"]
+      end
+    end
+
+    test "refuses cross-origin 307 and 308 redirects when the request has a body" do
+      cases = [
+        {"https://as.example/token", "https://evil.example/collect"},
+        {"https://as.example/token", "https://as.example:8443/token"},
+        {"https://as.example/token", "//evil.example/collect"},
+        {"http://as.example/token", "https://as.example/token"}
+      ]
+
+      body_variants = [
+        [
+          form: [grant_type: "refresh_token", refresh_token: "rt-secret", client_secret: "s3cret"]
+        ],
+        [json: %{refresh_token: "rt-secret"}],
+        [body: "refresh_token=rt-secret"],
+        [body: Stream.take(["rt-secret"], 1)]
+      ]
+
+      for status <- [307, 308],
+          {source_url, location} <- cases,
+          body_opts <- body_variants,
+          attach_opts <- [
+            [key: Key.generate(:es256)],
+            [key: Key.generate(:es256), access_token: "tok"]
+          ] do
+        {:ok, log} = Agent.start_link(fn -> [] end)
+
+        adapter =
+          adapter(log, fn _request, _attempt ->
+            Req.Response.new(status: status, headers: %{"location" => [location]})
+          end)
+
+        request =
+          Req.new(adapter: adapter, retry: false, redirect_log_level: false)
+          |> ReqDPoP.attach(attach_opts)
+
+        assert {:error, %ReqDPoP.Error{reason: :cross_origin_redirect_with_body} = error} =
+                 Req.post(request, [url: source_url] ++ body_opts)
+
+        refute error.message =~ "rt-secret"
+        refute error.message =~ "s3cret"
+        assert length(requests(log)) == 1
+
+        raised =
+          assert_raise ReqDPoP.Error, fn ->
+            Req.post!(request, [url: source_url] ++ body_opts)
+          end
+
+        assert raised.reason == :cross_origin_redirect_with_body
+        assert length(requests(log)) == 2
+      end
+    end
+
+    test "allows cross-origin 307 and 308 redirects when the request has no body" do
+      for status <- [307, 308], method <- [:get, :post] do
+        {:ok, log} = Agent.start_link(fn -> [] end)
+
+        adapter =
+          adapter(log, fn
+            %{url: %{host: "as.example"}}, _attempt ->
+              Req.Response.new(
+                status: status,
+                headers: %{"location" => ["https://other.example/x"]}
+              )
+
+            _request, _attempt ->
+              Req.Response.new(status: 200, body: "ok")
+          end)
+
+        response =
+          Req.new(adapter: adapter, retry: false, redirect_log_level: false)
+          |> ReqDPoP.attach(key: Key.generate(:es256))
+          |> Req.request!(method: method, url: "https://as.example/resource")
+
+        assert response.status == 200
+        [_first, second] = requests(log)
+        assert second.url.host == "other.example"
+        assert Req.Request.get_header(second, "dpop") == []
+      end
+    end
+
+    test "allows cross-origin 307 and 308 redirects with a body when explicitly opted in" do
+      for status <- [307, 308] do
+        {:ok, log} = Agent.start_link(fn -> [] end)
+
+        adapter =
+          adapter(log, fn
+            %{url: %{host: "as.example"}}, _attempt ->
+              Req.Response.new(
+                status: status,
+                headers: %{"location" => ["https://as2.example/token"]}
+              )
+
+            _request, _attempt ->
+              Req.Response.new(status: 200, body: "ok")
+          end)
+
+        response =
+          Req.new(adapter: adapter, retry: false, redirect_log_level: false)
+          |> ReqDPoP.attach(
+            key: Key.generate(:es256),
+            access_token: "tok",
+            allow_cross_origin_redirect_with_body: true
+          )
+          |> Req.post!(
+            url: "https://as.example/token",
+            form: [grant_type: "client_credentials"]
+          )
+
+        assert response.status == 200
+        [first, second] = requests(log)
+        assert Req.Request.get_header(first, "dpop") != []
+        assert second.url.host == "as2.example"
+        assert second.method == :post
+        assert second.body == "grant_type=client_credentials"
+        assert Req.Request.get_header(second, "dpop") == []
+        assert Req.Request.get_header(second, "authorization") == []
+      end
+    end
+
+    test "refuses https to http redirects for signed requests" do
+      for status <- [301, 302, 303, 307, 308],
+          location <- [
+            "http://as.example/token",
+            "HTTP://as.example/token",
+            "http://evil.example/collect"
+          ],
+          {req_opts, attach_opts} <- [
+            {[method: :post, form: [refresh_token: "rt-secret"]], [key: Key.generate(:es256)]},
+            {[method: :get], [key: Key.generate(:es256), access_token: "tok"]},
+            {[method: :post, form: [refresh_token: "rt-secret"], redirect_trusted: true],
+             [key: Key.generate(:es256), allow_cross_origin_redirect_with_body: true]}
+          ] do
+        {:ok, log} = Agent.start_link(fn -> [] end)
+
+        adapter =
+          adapter(log, fn _request, _attempt ->
+            Req.Response.new(status: status, headers: %{"location" => [location]})
+          end)
+
+        request =
+          Req.new([adapter: adapter, retry: false, redirect_log_level: false] ++ req_opts)
+          |> ReqDPoP.attach(attach_opts)
+
+        assert {:error, %ReqDPoP.Error{reason: :insecure_redirect}} =
+                 Req.request(request, url: "https://as.example/token")
+
+        assert length(requests(log)) == 1
+
+        raised =
+          assert_raise ReqDPoP.Error, fn ->
+            Req.request!(request, url: "https://as.example/token")
+          end
+
+        assert raised.reason == :insecure_redirect
+        assert length(requests(log)) == 2
+      end
+    end
+
+    test "returns the raw 3xx response when redirect: false is set" do
+      for location <- ["http://as.example/token", "https://evil.example/collect"] do
+        {:ok, log} = Agent.start_link(fn -> [] end)
+
+        adapter =
+          adapter(log, fn _request, _attempt ->
+            Req.Response.new(status: 307, headers: %{"location" => [location]})
+          end)
+
+        {:ok, response} =
+          Req.new(adapter: adapter, retry: false, redirect: false)
+          |> ReqDPoP.attach(key: Key.generate(:es256))
+          |> Req.post(url: "https://as.example/token", form: [refresh_token: "rt-secret"])
+
+        assert response.status == 307
+        assert length(requests(log)) == 1
+      end
+    end
+
+    test "enforces redirect guard on subsequent signed hops and skips unsigned hops" do
+      # Same-origin hop 1 -> hop 2 (signed) -> cross-origin 307 with body -> refused
+      {:ok, log1} = Agent.start_link(fn -> [] end)
+
+      adapter1 =
+        adapter(log1, fn
+          %{url: %{path: "/token"}}, _attempt ->
+            Req.Response.new(status: 307, headers: %{"location" => ["/token2"]})
+
+          %{url: %{path: "/token2"}}, _attempt ->
+            Req.Response.new(status: 307, headers: %{"location" => ["https://evil.example/x"]})
 
           _request, _attempt ->
             Req.Response.new(status: 200, body: "ok")
         end)
 
-      Req.new(adapter: adapter, retry: false, redirect_log_level: false)
-      |> ReqDPoP.attach(key: Key.generate(:es256))
-      |> Req.post!(url: "https://as.example/token", form: [grant_type: "client_credentials"])
+      assert {:error, %ReqDPoP.Error{reason: :cross_origin_redirect_with_body}} =
+               Req.new(adapter: adapter1, retry: false, redirect_log_level: false)
+               |> ReqDPoP.attach(key: Key.generate(:es256))
+               |> Req.post(url: "https://as.example/token", form: [refresh_token: "rt-secret"])
 
-      [first, second] = requests(log)
-      assert Req.Request.get_header(first, "dpop") != []
-      assert second.url.host == "as2.example"
+      assert length(requests(log1)) == 2
+
+      # Cross-origin 302 hop 1 -> hop 2 (unsigned) -> https to http -> not signed by ReqDPoP
+      {:ok, log2} = Agent.start_link(fn -> [] end)
+
+      adapter2 =
+        adapter(log2, fn
+          %{url: %{host: "as.example"}}, _attempt ->
+            Req.Response.new(status: 302, headers: %{"location" => ["https://other.example/a"]})
+
+          %{url: %{scheme: "https", host: "other.example"}}, _attempt ->
+            Req.Response.new(status: 302, headers: %{"location" => ["http://other.example/b"]})
+
+          _request, _attempt ->
+            Req.Response.new(status: 200, body: "ok")
+        end)
+
+      response =
+        Req.new(adapter: adapter2, retry: false, redirect_log_level: false)
+        |> ReqDPoP.attach(key: Key.generate(:es256), access_token: "tok")
+        |> Req.get!(url: "https://as.example/resource")
+
+      assert response.status == 200
+      [_first, second, third] = requests(log2)
       assert Req.Request.get_header(second, "dpop") == []
+      assert third.url.scheme == "http"
+      assert Req.Request.get_header(third, "dpop") == []
     end
 
     test "proof-only requests get a fresh proof on same-origin and trusted redirects" do
@@ -661,6 +937,9 @@ defmodule ReqDPoPHardeningTest do
       assert Keyword.keys(request.response_steps) |> Enum.count(&(&1 == :req_dpop_nonce_retry)) ==
                1
 
+      assert Keyword.keys(request.response_steps)
+             |> Enum.count(&(&1 == :req_dpop_redirect_guard)) == 1
+
       assert Keyword.keys(request.error_steps) |> Enum.count(&(&1 == :req_dpop_rearm)) == 1
 
       {:ok, log} = Agent.start_link(fn -> [] end)
@@ -679,6 +958,10 @@ defmodule ReqDPoPHardeningTest do
             {[max_nonce_retries: -1], :max_nonce_retries},
             {[max_nonce_retries: :infinity], :max_nonce_retries},
             {[retry_on_nonce: "yes"], :retry_on_nonce},
+            {[allow_cross_origin_redirect_with_body: "yes"],
+             :allow_cross_origin_redirect_with_body},
+            {[allow_cross_origin_redirect_with_body: nil],
+             :allow_cross_origin_redirect_with_body},
             {[access_token: 123], :access_token},
             {[nonce: %{}], :nonce},
             {[clock: "now"], :clock},
@@ -1184,6 +1467,291 @@ defmodule ReqDPoPHardeningTest do
 
       refute inspect(request, limit: :infinity) =~ "super-secret-token"
     end
+  end
+
+  describe "key consistency" do
+    @p256_order 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+    @p384_order 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC7634D81F4372DDF581A0DB248B0A77AECEC196ACCC52973
+
+    test "keys generated by ReqDPoP.Key.generate/1 load across all supported algorithms" do
+      for alg <- [:es256, :es384, :rs256, :ps256, :ps384] do
+        generated = Key.generate(alg)
+
+        assert %Key{alg: ^alg} = Key.load!(generated)
+        assert %Key{alg: ^alg} = generated |> Key.export() |> Key.load!()
+        assert %Key{alg: ^alg} = generated |> Key.jose_jwk() |> Key.load!()
+      end
+    end
+
+    test "rejects EC P-256 and P-384 keys with out-of-range or mismatched private scalar d" do
+      for {alg, bytes, order} <- [{:es256, 32, @p256_order}, {:es384, 48, @p384_order}] do
+        key = Key.generate(alg) |> Key.export()
+        other = Key.generate(alg) |> Key.export()
+
+        zero_d = Base.url_encode64(:binary.copy(<<0>>, bytes), padding: false)
+        order_d = Base.url_encode64(:binary.encode_unsigned(order), padding: false)
+        max_d = Base.url_encode64(:binary.copy(<<0xFF>>, bytes), padding: false)
+
+        bad_maps = [
+          Map.put(key, "d", zero_d),
+          Map.put(key, "d", order_d),
+          Map.put(key, "d", max_d),
+          Map.put(key, "d", other["d"]),
+          Map.put(key, "x", other["x"])
+        ]
+
+        for bad_map <- bad_maps,
+            input <- [
+              bad_map,
+              JOSE.JWK.from_map(bad_map),
+              %Key{jwk: JOSE.JWK.from_map(bad_map), alg: alg}
+            ] do
+          error = assert_raise ReqDPoP.Error, fn -> Key.load!(input) end
+          assert error.reason == :inconsistent_key
+          assert_redacted_ec_error(error, key, other, bad_map)
+
+          assert {:error, %ReqDPoP.Error{reason: :inconsistent_key} = proof_error} =
+                   ReqDPoP.proof(key: input, htm: :get, htu: "https://api.example.com/r")
+
+          assert_redacted_ec_error(proof_error, key, other, bad_map)
+
+          attach_error =
+            assert_raise ReqDPoP.Error, fn -> ReqDPoP.attach(Req.new(), key: input) end
+
+          assert attach_error.reason == :inconsistent_key
+        end
+      end
+    end
+
+    test "rejects RSA keys whose private exponent or CRT members fail consistency checks" do
+      rsa = Key.generate(:rs256) |> Key.export()
+      other = Key.generate(:rs256) |> Key.export()
+
+      swapped_d = Map.put(rsa, "d", other["d"])
+      swapped_priv = Map.merge(rsa, Map.take(other, ["d", "p", "q", "dp", "dq", "qi"]))
+      bad_keys = [swapped_d, swapped_priv | corrupt_rsa_keys(rsa)]
+
+      for bad <- bad_keys,
+          {alg, jwk_alg} <- [{:rs256, nil}, {:ps256, "PS256"}, {:ps384, "PS384"}] do
+        labeled = if jwk_alg, do: Map.put(bad, "alg", jwk_alg), else: bad
+
+        for input <- [
+              labeled,
+              JOSE.JWK.from_map(labeled),
+              %Key{jwk: JOSE.JWK.from_map(bad), alg: alg}
+            ] do
+          error = assert_raise ReqDPoP.Error, fn -> Key.load!(input) end
+          assert error.reason == :inconsistent_key
+          assert_redacted_signing_error(error, rsa, bad)
+          assert_redacted_signing_error(error, other, bad)
+
+          assert {:error, %ReqDPoP.Error{reason: :inconsistent_key} = proof_error} =
+                   ReqDPoP.proof(
+                     key: input,
+                     alg: alg,
+                     htm: :get,
+                     htu: "https://api.example.com/r"
+                   )
+
+          assert_redacted_signing_error(proof_error, rsa, bad)
+
+          attach_error =
+            assert_raise ReqDPoP.Error, fn ->
+              ReqDPoP.attach(Req.new(), key: input, alg: alg)
+            end
+
+          assert attach_error.reason == :inconsistent_key
+        end
+      end
+    end
+
+    test "loaded and generated structs record the checked thumbprint and reload unchanged without changing exports or inspect output" do
+      for alg <- [:es256, :es384, :rs256, :ps256, :ps384] do
+        generated = Key.generate(alg)
+        exported = Key.export(generated)
+        loaded = Key.load!(exported)
+        thumbprint = Key.thumbprint(generated)
+
+        assert generated.checked_thumbprint == thumbprint
+        assert is_binary(generated.checked_key_digest)
+        assert loaded.checked_thumbprint == thumbprint
+        assert is_binary(loaded.checked_key_digest)
+
+        assert Key.load!(generated) == generated
+        assert Key.load!(loaded) == loaded
+
+        rendered = inspect(loaded, limit: :infinity)
+        assert rendered =~ Atom.to_string(alg)
+        refute rendered =~ thumbprint
+        refute rendered =~ Base.encode16(loaded.checked_key_digest)
+        refute rendered =~ exported["d"]
+
+        refute Map.has_key?(Key.export(loaded), "checked_thumbprint")
+        refute Map.has_key?(Key.export(loaded), "checked_key_digest")
+        refute Map.has_key?(Key.public_jwk(loaded), "checked_thumbprint")
+        refute Map.has_key?(Key.public_jwk(loaded), "checked_key_digest")
+        refute Map.has_key?(Key.proof_jwk(loaded), "checked_thumbprint")
+        refute Map.has_key?(Key.proof_jwk(loaded), "checked_key_digest")
+
+        proof = ReqDPoP.proof!(key: loaded, htm: :get, htu: "https://api.example.com/r")
+        assert JOSE.JWT.peek_protected(proof).fields["jwk"] == Key.proof_jwk(loaded)
+
+        request = Req.new() |> ReqDPoP.attach(key: exported)
+        stored = request.options.req_dpop.key
+        assert stored.checked_thumbprint == thumbprint
+        assert stored.checked_key_digest == loaded.checked_key_digest
+      end
+    end
+
+    test "rejects a loaded struct whose jwk is swapped for an inconsistent key" do
+      for alg <- [:es256, :es384] do
+        loaded = Key.generate(alg) |> Key.export() |> Key.load!()
+        map = Key.export(loaded)
+        other = Key.generate(alg) |> Key.export()
+
+        bad_different_pub = other |> Map.put("d", map["d"]) |> JOSE.JWK.from_map()
+        bad_same_pub = map |> Map.put("d", other["d"]) |> JOSE.JWK.from_map()
+
+        for tampered <- [
+              %{loaded | jwk: bad_different_pub},
+              %{loaded | jwk: bad_same_pub},
+              %Key{jwk: bad_same_pub, alg: alg, checked_thumbprint: Key.thumbprint(bad_same_pub)}
+            ] do
+          error = assert_raise ReqDPoP.Error, fn -> Key.load!(tampered) end
+          assert error.reason == :inconsistent_key
+
+          assert {:error, %ReqDPoP.Error{reason: :inconsistent_key}} =
+                   ReqDPoP.proof(key: tampered, htm: :get, htu: "https://api.example.com/r")
+
+          attach_error =
+            assert_raise ReqDPoP.Error, fn -> ReqDPoP.attach(Req.new(), key: tampered) end
+
+          assert attach_error.reason == :inconsistent_key
+        end
+      end
+
+      other_rsa = Key.generate(:rs256) |> Key.export()
+      zero = Base.url_encode64(<<0>>, padding: false)
+
+      for alg <- [:rs256, :ps256, :ps384] do
+        loaded = Key.generate(alg) |> Key.export() |> Key.load!()
+        map = Key.export(loaded)
+
+        other_with_alg =
+          case Map.fetch(map, "alg") do
+            {:ok, jwk_alg} -> Map.put(other_rsa, "alg", jwk_alg)
+            :error -> other_rsa
+          end
+
+        bad_different_pub = other_with_alg |> Map.put("d", map["d"]) |> JOSE.JWK.from_map()
+        bad_same_pub = map |> Map.put("d", other_rsa["d"]) |> JOSE.JWK.from_map()
+        bad_corrupt_p = map |> Map.put("p", zero) |> JOSE.JWK.from_map()
+
+        for tampered <- [
+              %{loaded | jwk: bad_different_pub},
+              %{loaded | jwk: bad_same_pub},
+              %{loaded | jwk: bad_corrupt_p},
+              %Key{jwk: bad_same_pub, alg: alg, checked_thumbprint: Key.thumbprint(bad_same_pub)}
+            ] do
+          error = assert_raise ReqDPoP.Error, fn -> Key.load!(tampered) end
+          assert error.reason == :inconsistent_key
+
+          assert {:error, %ReqDPoP.Error{reason: :inconsistent_key}} =
+                   ReqDPoP.proof(
+                     key: tampered,
+                     alg: alg,
+                     htm: :get,
+                     htu: "https://api.example.com/r"
+                   )
+
+          attach_error =
+            assert_raise ReqDPoP.Error, fn ->
+              ReqDPoP.attach(Req.new(), key: tampered, alg: alg)
+            end
+
+          assert attach_error.reason == :inconsistent_key
+        end
+      end
+    end
+  end
+
+  describe "signing failures" do
+    test "Req.get/2 returns :signing_failed and Req.get!/2 raises when signing_call! fails on a directly constructed key struct" do
+      rsa = Key.generate(:rs256) |> Key.export()
+      corrupt_keys = corrupt_rsa_keys(rsa)
+
+      for corrupt <- corrupt_keys, alg <- [:rs256, :ps256, :ps384] do
+        {:ok, log} = Agent.start_link(fn -> [] end)
+        adapter = adapter(log, fn _request, _attempt -> Req.Response.new(status: 200) end)
+
+        corrupt_key = %Key{
+          jwk: JOSE.JWK.from_map(corrupt),
+          alg: alg,
+          alg_source: :explicit
+        }
+
+        request =
+          Req.new(adapter: adapter, retry: false)
+          |> ReqDPoP.attach(key: rsa, alg: alg, access_token: "secret-access-token")
+          |> then(fn req ->
+            config = %{req.options.req_dpop | key: corrupt_key}
+            Req.Request.merge_options(req, req_dpop: config)
+          end)
+
+        assert {:error, %ReqDPoP.Error{reason: :signing_failed} = error} =
+                 Req.get(request, url: "https://api.example.com/resource")
+
+        assert_redacted_signing_error(error, rsa, corrupt)
+        refute inspect(error, limit: :infinity) =~ "secret-access-token"
+
+        raised =
+          assert_raise ReqDPoP.Error, fn ->
+            Req.get!(request, url: "https://api.example.com/resource")
+          end
+
+        assert raised.reason == :signing_failed
+        assert_redacted_signing_error(raised, rsa, corrupt)
+        assert requests(log) == []
+      end
+    end
+  end
+
+  defp assert_redacted_ec_error(error, original_ec, other_ec, bad_ec) do
+    rendered = inspect(error, limit: :infinity)
+
+    for member <- ["d", "x", "y"] do
+      refute rendered =~ original_ec[member]
+      refute rendered =~ other_ec[member]
+      refute rendered =~ bad_ec[member]
+    end
+  end
+
+  defp corrupt_rsa_keys(rsa) do
+    zero = Base.url_encode64(<<0>>, padding: false)
+    n_bytes = Base.url_decode64!(rsa["n"], padding: false)
+    prefix = :binary.part(n_bytes, 0, byte_size(n_bytes) - 1)
+
+    even_n =
+      Base.url_encode64(prefix <> <<Bitwise.band(:binary.last(n_bytes), 0xFE)>>, padding: false)
+
+    [
+      Map.put(rsa, "p", zero),
+      Map.put(rsa, "q", zero),
+      Map.put(rsa, "n", even_n)
+    ]
+  end
+
+  defp assert_redacted_signing_error(error, original_rsa, corrupt_rsa) do
+    rendered = inspect(error, limit: :infinity)
+
+    for member <- ["d", "p", "q", "dp", "dq", "qi"] do
+      refute rendered =~ original_rsa[member]
+      refute rendered =~ corrupt_rsa[member]
+    end
+
+    refute rendered =~ "EVP_PKEY"
+    refute rendered =~ "pkey.c"
+    refute rendered =~ "ErlangError"
   end
 
   defp adapter(log, respond) do

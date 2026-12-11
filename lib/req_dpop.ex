@@ -31,6 +31,21 @@ defmodule ReqDPoP do
   The redirect target receives neither the token nor a proof unless Req's
   `redirect_trusted: true` is set.
 
+  For a request the plugin signs, its response step refuses two classes of
+  redirects before Req follows them:
+
+    * any redirect from `https` to `http` fails with `%ReqDPoP.Error{reason:
+      :insecure_redirect}`, even when `redirect_trusted: true` or
+      `allow_cross_origin_redirect_with_body: true` is set;
+    * a `307` or `308` redirect to a different origin (scheme, host, or port)
+      when the request carries a body fails with `%ReqDPoP.Error{reason:
+      :cross_origin_redirect_with_body}`, unless
+      `allow_cross_origin_redirect_with_body: true` or Req's
+      `redirect_trusted: true` is set.
+
+  Same-origin redirects and cross-origin `301`/`302`/`303` redirects that drop
+  the request body keep working as before.
+
   ## Target URI override
 
   RFC 9449 section 4.2 defines `htu` as the target URI of the request the proof
@@ -85,10 +100,13 @@ defmodule ReqDPoP do
           | {:origin, binary()}
           | {:retry_on_nonce, boolean()}
           | {:max_nonce_retries, non_neg_integer()}
+          | {:allow_cross_origin_redirect_with_body, boolean()}
 
   @default_max_nonce_retries 1
   @option :req_dpop
   @step :req_dpop
+  @redirect_statuses [301, 302, 303, 307, 308]
+  @body_preserving_redirect_statuses [307, 308]
 
   @doc """
   Attaches DPoP proof generation to a `Req.Request`.
@@ -114,6 +132,13 @@ defmodule ReqDPoP do
       server challenge takes precedence for the origin that sent it.
     * `:retry_on_nonce` - retries once on DPoP nonce challenges by default.
     * `:max_nonce_retries` - defaults to `1`, counted per origin.
+    * `:allow_cross_origin_redirect_with_body` - defaults to `false`. When
+      `false` (and Req's `redirect_trusted: true` is not set), a `307` or `308`
+      redirect to a different origin on a signed request that carries a body is
+      refused with `%ReqDPoP.Error{reason: :cross_origin_redirect_with_body}`.
+      Set to `true` to replay the body across origins without sending the
+      `Authorization` or `DPoP` headers. Redirects from `https` to `http` are
+      always refused with `:insecure_redirect`.
     * `:clock` - injectable Unix-second clock for tests.
     * `:jti` - injectable JTI generator for tests.
     * `:alg` - optional. Must match the key type and any declared JWK `alg`
@@ -149,7 +174,10 @@ defmodule ReqDPoP do
     else
       request
       |> Req.Request.append_request_steps([{@step, &put_dpop_headers/1}])
-      |> Req.Request.prepend_response_steps(req_dpop_nonce_retry: &retry_nonce_challenge/1)
+      |> Req.Request.prepend_response_steps(
+        req_dpop_nonce_retry: &retry_nonce_challenge/1,
+        req_dpop_redirect_guard: &guard_redirect/1
+      )
       |> Req.Request.prepend_error_steps(req_dpop_rearm: &rearm_after_error/1)
     end
   end
@@ -373,6 +401,97 @@ defmodule ReqDPoP do
     end
   end
 
+  # Runs before Req's redirect step so signed requests never downgrade from
+  # https to http or replay a request body across origins on 307/308
+  # (RFC 9110 sections 15.4.8 and 15.4.9).
+  defp guard_redirect({%Req.Request{} = request, %Req.Response{} = response}) do
+    with true <- response.status in @redirect_statuses,
+         true <- following_redirects?(request),
+         true <- signed_request?(request),
+         [location | _] <- Req.Response.get_header(response, "location") do
+      config = Req.Request.fetch_option!(request, @option)
+      source = normalized_origin(request.url)
+      target = request.url |> URI.merge(URI.parse(location)) |> normalized_origin()
+
+      cond do
+        https_downgrade?(source, target) ->
+          refuse_redirect(
+            request,
+            response,
+            :insecure_redirect,
+            "refusing https to http redirect for a DPoP-signed request"
+          )
+
+        response.status in @body_preserving_redirect_statuses and source != target and
+          has_body?(request) and not cross_origin_body_redirect_allowed?(request, config) ->
+          refuse_redirect(
+            request,
+            response,
+            :cross_origin_redirect_with_body,
+            "refusing cross-origin redirect with request body for a DPoP-signed request"
+          )
+
+        true ->
+          {request, response}
+      end
+    else
+      _ -> {request, response}
+    end
+  end
+
+  defp following_redirects?(request) do
+    Keyword.has_key?(request.response_steps, :redirect) and
+      case Req.Request.fetch_option(request, :follow_redirects) do
+        {:ok, redirect?} -> redirect? == true
+        :error -> Req.Request.get_option(request, :redirect, true) == true
+      end
+  end
+
+  defp signed_request?(request) do
+    Req.Request.get_header(request, "dpop") != []
+  end
+
+  defp normalized_origin(%URI{scheme: scheme, host: host, port: port}) do
+    scheme = if is_binary(scheme), do: String.downcase(scheme), else: scheme
+    host = if is_binary(host), do: String.downcase(host), else: host
+    port = port || default_port(scheme)
+    {scheme, host, port}
+  end
+
+  defp default_port("http"), do: 80
+  defp default_port("https"), do: 443
+  defp default_port(_scheme), do: nil
+
+  defp https_downgrade?({"https", _host, _port}, {"http", _target_host, _target_port}), do: true
+  defp https_downgrade?(_source, _target), do: false
+
+  defp has_body?(%Req.Request{body: nil, options: options}) do
+    not is_nil(options[:form]) or
+      not is_nil(options[:form_multipart]) or
+      not is_nil(options[:json])
+  end
+
+  defp has_body?(%Req.Request{body: ""}), do: false
+  defp has_body?(%Req.Request{body: []}), do: false
+
+  defp has_body?(%Req.Request{body: body}) when is_list(body) do
+    :erlang.iolist_size(body) > 0
+  rescue
+    ArgumentError -> true
+  end
+
+  defp has_body?(%Req.Request{body: _body}), do: true
+
+  defp cross_origin_body_redirect_allowed?(request, config) do
+    config.allow_cross_origin_redirect_with_body == true or
+      request.options[:redirect_trusted] == true
+  end
+
+  defp refuse_redirect(request, response, reason, message) do
+    cancel_async(response)
+    Req.Request.halt(request, %Error{reason: reason, message: message})
+  end
+
   defp update_private(request, key, default, fun) do
     Req.Request.put_private(request, key, fun.(Req.Request.get_private(request, key, default)))
   end
@@ -445,9 +564,16 @@ defmodule ReqDPoP do
   end
 
   defp sign_proof(key, _alg, header, claims) do
-    key
-    |> Key.jose_jwk()
-    |> JOSE.JWT.sign(header, claims)
+    jwk = Key.jose_jwk(key)
+    {_modules, payload} = claims |> JOSE.JWT.from_map() |> JOSE.JWT.to_binary()
+    jws = JOSE.JWS.from_map(header)
+
+    signed =
+      signing_call!(fn ->
+        JOSE.JWS.sign(jwk, payload, jws)
+      end)
+
+    signed
     |> JOSE.JWS.compact()
     |> elem(1)
   end
@@ -460,13 +586,28 @@ defmodule ReqDPoP do
     private_key = key |> Key.jose_jwk() |> JOSE.JWK.to_key() |> elem(1)
 
     signature =
-      :public_key.sign(signing_input, digest, private_key,
-        rsa_padding: :rsa_pkcs1_pss_padding,
-        rsa_pss_saltlen: salt_length,
-        rsa_mgf1_md: digest
-      )
+      signing_call!(fn ->
+        :public_key.sign(signing_input, digest, private_key,
+          rsa_padding: :rsa_pkcs1_pss_padding,
+          rsa_pss_saltlen: salt_length,
+          rsa_mgf1_md: digest
+        )
+      end)
 
     signing_input <> "." <> encode64(signature)
+  end
+
+  # A new error is raised on purpose instead of `reraise`: a :crypto or
+  # :public_key failure carries its arguments, including the private key, in
+  # the original stacktrace.
+  defp signing_call!(fun) do
+    fun.()
+  rescue
+    _error in [ErlangError, ArgumentError] ->
+      # credo:disable-for-next-line Credo.Check.Warning.RaiseInsideRescue
+      raise Error,
+        reason: :signing_failed,
+        message: "failed to sign DPoP proof"
   end
 
   defp encode64(value) when is_binary(value), do: Base.url_encode64(value, padding: false)
@@ -540,6 +681,8 @@ defmodule ReqDPoP do
       retry_on_nonce: option!(opts, :retry_on_nonce, true, &is_boolean/1),
       max_nonce_retries:
         option!(opts, :max_nonce_retries, @default_max_nonce_retries, &non_neg_integer?/1),
+      allow_cross_origin_redirect_with_body:
+        option!(opts, :allow_cross_origin_redirect_with_body, false, &is_boolean/1),
       clock: option!(opts, :clock, fn -> System.system_time(:second) end, &integer_or_fun?/1),
       jti: option!(opts, :jti, &default_jti/0, &value_or_fun?/1)
     }
