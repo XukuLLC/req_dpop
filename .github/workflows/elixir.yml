@@ -24,11 +24,10 @@ jobs:
           - elixir: "1.20"
             otp: "29"
             req: "lock"
-          # Oldest Req line the package allows. Req 0.6 re-runs the request
-          # pipeline differently from 0.7, so both need coverage.
+          # Oldest Req release the package allows.
           - elixir: "1.18"
             otp: "28"
-            req: "0.6"
+            req: "0.7.0"
 
     steps:
       - name: Checkout
@@ -70,10 +69,10 @@ jobs:
       - name: Install dependencies
         run: mix deps.get --check-locked
 
-      - name: Pin Req 0.6
-        if: matrix.req == '0.6'
+      - name: Pin Req 0.7.0
+        if: matrix.req == '0.7.0'
         run: |
-          sed -i 's/{:req, ">= 0.6.1 and < 1.0.0"}/{:req, "~> 0.6.3"}/' mix.exs
+          sed -i 's/{:req, ">= 0.7.0 and < 1.0.0"}/{:req, "== 0.7.0"}/' mix.exs
           mix deps.update req
 
       - name: Check formatting

@@ -42,7 +42,7 @@ defmodule ReqDPoP.MixProject do
 
   defp deps do
     [
-      {:req, ">= 0.6.1 and < 1.0.0"},
+      {:req, ">= 0.7.0 and < 1.0.0"},
       {:jose, "~> 1.11.13"},
 
       # Req's HTTP client. Not used directly; the floor keeps consumers off

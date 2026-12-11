@@ -4,6 +4,11 @@
 
 ### Behavior change
 
+- Requires Req 0.7.0 or later (was 0.6.1). Before 0.7.0, Req kept the request
+  body when a 301, 302 or 303 redirect changed POST to GET, so a token-endpoint
+  form (refresh token, client secret) could reach a cross-origin redirect
+  target; 0.7.0 clears the body and strips userinfo from redirect targets.
+  Upgrade Req before upgrading req_dpop.
 - Refuse `https` to `http` redirects and cross-origin `307`/`308` redirects
   with a request body for DPoP-signed requests in a response step running
   before Req's `redirect` step. Before: when Req followed redirects for a
