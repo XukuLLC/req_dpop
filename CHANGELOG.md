@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [0.11.1] - 2026-12-14
 
 ### Security
 
@@ -12,11 +12,10 @@
 
 ### Behavior change
 
-- With Mint 1.12.0, a trust store in a Req request's `:connect_options` that
-  holds only an end-entity certificate that is not self-signed no longer
-  authenticates that server: the TLS handshake fails with `unknown_ca` (before:
-  Mint accepted that server for any hostname; after: pin the issuing CA or a
-  self-signed certificate).
+- Check the trust store in Req's `:connect_options`
+  before upgrading. If it contains only a server certificate signed by a
+  separate CA, Mint 1.12.0 rejects the connection with `unknown_ca`. Trust
+  the issuing CA instead. The default OS trust store needs no change.
 
 ## [0.11.0] - 2026-12-10
 
