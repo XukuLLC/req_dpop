@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- Requires `mint >= 1.12.0 and < 2.0.0` (was `>= 1.10.2`). Mint 1.12.0 fixes
+  EEF-CVE-2026-144982, where a trust store holding a server's own end-entity
+  certificate let the holder of that certificate's key pass for any hostname,
+  and five client resource-exhaustion advisories (EEF-CVE-2026-134902, -140329,
+  -142018, -143856, -144881).
+
+### Behavior change
+
+- With Mint 1.12.0, a trust store in a Req request's `:connect_options` that
+  holds only an end-entity certificate that is not self-signed no longer
+  authenticates that server: the TLS handshake fails with `unknown_ca` (before:
+  Mint accepted that server for any hostname; after: pin the issuing CA or a
+  self-signed certificate).
+
 ## [0.11.0] - 2026-12-10
 
 ### Behavior change

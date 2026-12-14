@@ -47,8 +47,9 @@ defmodule ReqDPoP.MixProject do
 
       # Req's HTTP client. Not used directly; the floor keeps consumers off
       # mint releases with open advisories (EEF-CVE-2026-82672, -82728,
-      # -82729, -91043, -92103, -94194, all fixed by 1.10.2).
-      {:mint, ">= 1.10.2 and < 2.0.0"},
+      # -82729, -91043, -92103, -94194, fixed by 1.10.2; EEF-CVE-2026-134902,
+      # -140329, -142018, -143856, -144881, -144982, fixed by 1.12.0).
+      {:mint, ">= 1.12.0 and < 2.0.0"},
 
       # test-only interop: prove generated proofs pass Attesto's server verifier
       # without making Attesto a runtime dependency of this client package.
