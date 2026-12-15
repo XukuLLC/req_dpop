@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Requires `mint >= 1.12.1 and < 2.0.0` (was `>= 1.12.0`). Mint 1.12.0
+  raised a `MatchError` on every HTTPS connection that used the default trust
+  store when the operating system's store held a certificate OTP cannot decode
+  as a plain certificate, as the macOS System keychain can; 1.12.1 leaves such
+  certificates out of the trust anchors.
+
 ## [0.11.1] - 2026-12-14
 
 ### Security
