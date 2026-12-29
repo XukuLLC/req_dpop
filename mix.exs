@@ -88,8 +88,16 @@ defmodule ReqDPoP.MixProject do
       main: "readme",
       source_ref: "v#{@version}",
       source_url: @url,
-      extras: ["README.md", "CHANGELOG.md", "LICENSE"],
+      extras: [
+        "README.md",
+        "guides/keys_and_algorithms.md",
+        "guides/request_signing.md",
+        "guides/upgrade_0_9.md",
+        "CHANGELOG.md",
+        "LICENSE"
+      ],
       groups_for_extras: [
+        Guides: ~r/guides\//,
         Changelog: ~r/CHANGELOG\.md/,
         License: ~r/LICENSE/
       ]
@@ -104,7 +112,7 @@ defmodule ReqDPoP.MixProject do
         "Changelog" => "https://hexdocs.pm/req_dpop/changelog.html",
         "GitHub" => @url
       },
-      files: ~w(lib LICENSE mix.exs README.md CHANGELOG.md)
+      files: ~w(lib guides LICENSE mix.exs README.md CHANGELOG.md)
     ]
   end
 end
